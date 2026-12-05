@@ -1,0 +1,371 @@
+"use client";
+
+import { FormEvent, KeyboardEvent, useEffect, useState } from "react";
+
+type Status = {
+  connected: boolean;
+  email: string | null;
+};
+
+type Notice = {
+  type: "success" | "error";
+  text: string;
+};
+
+type ParsedRecipients = {
+  valid: string[];
+  invalid: string[];
+};
+
+const EMAIL_PATTERN = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+
+function parseRecipients(value: string): ParsedRecipients {
+  const addresses = value.split(/[,\s;]+/).filter(Boolean);
+  return {
+    valid: addresses.filter((address) => EMAIL_PATTERN.test(address)),
+    invalid: addresses.filter((address) => !EMAIL_PATTERN.test(address)),
+  };
+}
+
+function mergeRecipients(existing: string[], additions: string[]) {
+  const recipients = new Map<string, string>();
+  for (const address of [...existing, ...additions]) {
+    recipients.set(address.toLowerCase(), address);
+  }
+  return Array.from(recipients.values());
+}
+
+export default function Home() {
+  const [status, setStatus] = useState<Status | null>(null);
+  const [recipients, setRecipients] = useState<string[]>([]);
+  const [recipientInput, setRecipientInput] = useState("");
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [sending, setSending] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+
+  useEffect(() => {
+    fetch("/api/status")
+      .then((response) => response.json())
+      .then(setStatus)
+      .catch(() => setStatus({ connected: false, email: null }));
+  }, []);
+
+  function addRecipients(value: string) {
+    const parsed = parseRecipients(value);
+    if (parsed.valid.length > 0) {
+      setRecipients((current) => mergeRecipients(current, parsed.valid));
+    }
+    setRecipientInput(parsed.invalid.join(", "));
+    setNotice(
+      parsed.invalid.length > 0
+        ? { type: "error", text: `Check these email addresses: ${parsed.invalid.join(", ")}` }
+        : null,
+    );
+  }
+
+  function handleRecipientKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Enter" || event.key === "," || event.key === ";") {
+      event.preventDefault();
+      addRecipients(recipientInput);
+    } else if (event.key === "Backspace" && recipientInput.length === 0 && recipients.length > 0) {
+      setRecipients((current) => current.slice(0, -1));
+    }
+  }
+
+  async function sendEmail(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    const pending = parseRecipients(recipientInput);
+    const allRecipients = mergeRecipients(recipients, pending.valid);
+    if (pending.valid.length > 0) {
+      setRecipients(allRecipients);
+    }
+    if (pending.invalid.length > 0) {
+      setRecipientInput(pending.invalid.join(", "));
+      setNotice({ type: "error", text: `Check these email addresses: ${pending.invalid.join(", ")}` });
+      return;
+    }
+    if (allRecipients.length === 0) {
+      setNotice({ type: "error", text: "Add at least one valid recipient email address." });
+      return;
+    }
+    if (!subject.trim() || !body.trim()) {
+      setNotice({ type: "error", text: "Add a subject and message before sending." });
+      return;
+    }
+
+    setRecipients(allRecipients);
+    setRecipientInput("");
+    setSending(true);
+    setNotice(null);
+
+    try {
+      const response = await fetch("/api/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ recipients: allRecipients, subject, body }),
+      });
+      const data: { error?: string } = await response.json();
+
+      if (!response.ok) {
+        setNotice({ type: "error", text: data.error || "Could not send email." });
+      } else {
+        setNotice({ type: "success", text: `Your email was sent to ${allRecipients.length} recipient${allRecipients.length === 1 ? "" : "s"}.` });
+        setRecipients([]);
+        setSubject("");
+        setBody("");
+      }
+    } catch {
+      setNotice({ type: "error", text: "Could not reach the server. Please try again." });
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function disconnect() {
+    await fetch("/api/disconnect", { method: "POST" });
+    setStatus({ connected: false, email: null });
+    setRecipients([]);
+    setRecipientInput("");
+    setNotice(null);
+  }
+
+  return (
+    <main className="app-shell">
+      <div className="background-glow background-glow-one" aria-hidden="true" />
+      <div className="background-glow background-glow-two" aria-hidden="true" />
+
+      <div className="workspace">
+        <header className="topbar">
+          <a className="brand-lockup" href="/" aria-label="Smart Gmail Sender home">
+            <span className="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h13A2.5 2.5 0 0 1 21 6.5v11a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-11Zm2 .15v.1l7 5.25 7-5.25v-.1a.5.5 0 0 0-.5-.5h-13a.5.5 0 0 0-.5.5ZM19 9.25l-6.4 4.8a1 1 0 0 1-1.2 0L5 9.25v8.25a.5.5 0 0 0 .5.5h13a.5.5 0 0 0 .5-.5V9.25Z" />
+              </svg>
+            </span>
+            <span className="brand-copy">
+              <strong>Smart Mail</strong>
+              <span>GMAIL WORKSPACE</span>
+            </span>
+          </a>
+
+          <div className="topbar-status">
+            <span className={`status-dot ${status?.connected ? "is-connected" : ""}`} />
+            <span>
+              {status === null
+                ? "Checking connection"
+                : status.connected
+                  ? `Connected${status.email ? ` - ${status.email}` : ""}`
+                  : "Gmail not connected"}
+            </span>
+          </div>
+        </header>
+
+        <section className="hero-panel">
+          <div className="hero-copy">
+            <p className="eyebrow"><span className="eyebrow-mark" /> YOUR CALM CORNER FOR EMAIL</p>
+            <h1>Good email starts<br /><span>with a clear note.</span></h1>
+            <p className="hero-description">
+              Write once, reach everyone. A simpler way to send thoughtful messages from your Gmail.
+            </p>
+            <div className="privacy-note">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M10 1.8 3.2 4.4v4.7c0 4.2 2.9 7.8 6.8 9.1 3.9-1.3 6.8-4.9 6.8-9.1V4.4L10 1.8Zm0 2.1 4.7 1.8v3.4c0 3.2-2 6-4.7 7.2-2.7-1.2-4.7-4-4.7-7.2V5.7L10 3.9Zm-1 7.5L7.3 9.7l-1.2 1.2L9 13.8l4.9-4.9-1.2-1.2L9 11.4Z" />
+              </svg>
+              <span>Sent securely through your connected Gmail account</span>
+            </div>
+          </div>
+
+          <div className="hero-art" aria-hidden="true">
+            <span className="art-orbit orbit-one" />
+            <span className="art-orbit orbit-two" />
+            <div className="art-card">
+              <div className="art-card-top"><span /><span /><span /></div>
+              <div className="art-envelope">
+                <svg viewBox="0 0 100 74">
+                  <path className="envelope-back" d="M8 16a8 8 0 0 1 8-8h68a8 8 0 0 1 8 8v42a8 8 0 0 1-8 8H16a8 8 0 0 1-8-8V16Z" />
+                  <path className="envelope-front" d="m8 18 37 28a8 8 0 0 0 10 0l37-28v40a8 8 0 0 1-8 8H16a8 8 0 0 1-8-8V18Z" />
+                  <path className="envelope-flap" d="m8 16 37 29a8 8 0 0 0 10 0l37-29" />
+                </svg>
+              </div>
+              <span className="art-sparkle sparkle-one">*</span>
+              <span className="art-sparkle sparkle-two">*</span>
+            </div>
+            <div className="art-floating-label"><span className="floating-check">OK</span> Ready to send</div>
+          </div>
+        </section>
+
+        <section className="content-grid">
+          <div className="composer-card">
+            <div className="composer-heading">
+              <div className="compose-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                  <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v6.2a6.6 6.6 0 0 0-2-.7V8l-6 4.5L6 8v9.5c0 .3.2.5.5.5h5.2c.2.7.5 1.4 1 2H6.5A2.5 2.5 0 0 1 4 17.5v-12ZM6.5 5a.5.5 0 0 0-.5.5v.1l6 4.5 6-4.5v-.1a.5.5 0 0 0-.5-.5h-11Zm14.1 9.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9Zm-.8 2h1.6v1.7h1.7v1.6h-1.7v1.7h-1.6v-1.7h-1.7v-1.6h1.7v-1.7Z" />
+                </svg>
+              </div>
+              <div>
+                <p className="eyebrow">MESSAGE COMPOSER</p>
+                <h2>New message</h2>
+              </div>
+              <span className="draft-badge">NEW</span>
+            </div>
+
+            {status === null ? (
+              <div className="loading-panel">
+                <span className="loading-spinner" />
+                <span>Checking your Gmail connection...</span>
+              </div>
+            ) : !status.connected ? (
+              <div className="connect-panel">
+                <div className="connect-icon" aria-hidden="true">G</div>
+                <h3>Connect your Gmail</h3>
+                <p>Authorize Smart Mail to send messages from your account. You can disconnect at any time.</p>
+                <a className="primary-button connect-button" href="/api/auth">
+                  <span>Connect with Google</span>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4" /></svg>
+                </a>
+              </div>
+            ) : (
+              <>
+                <div className="connected-banner">
+                  <span className="connected-avatar" aria-hidden="true">
+                    {(status.email || "G").charAt(0).toUpperCase()}
+                  </span>
+                  <span className="connected-copy">
+                    <span>Sending from</span>
+                    <strong>{status.email || "Connected Gmail account"}</strong>
+                  </span>
+                  <button className="text-button" type="button" onClick={disconnect}>Disconnect</button>
+                </div>
+
+                <form className="compose-form" onSubmit={sendEmail}>
+                  <div className="form-field">
+                    <div className="field-heading">
+                      <label htmlFor="recipients">To</label>
+                      <span className="field-caption">Multiple recipients supported</span>
+                    </div>
+                    <div className="recipient-box">
+                      <div className="recipient-chips" aria-label="Selected recipients">
+                        {recipients.map((address) => (
+                          <span className="recipient-chip" key={address.toLowerCase()}>
+                            <span>{address}</span>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${address}`}
+                              onClick={() => setRecipients((current) => current.filter((item) => item.toLowerCase() !== address.toLowerCase()))}
+                            >
+                              x
+                            </button>
+                          </span>
+                        ))}
+                        <input
+                          id="recipients"
+                          type="text"
+                          value={recipientInput}
+                          onChange={(event) => setRecipientInput(event.target.value)}
+                          onKeyDown={handleRecipientKeyDown}
+                          placeholder={recipients.length > 0 ? "Add another email..." : "name@example.com"}
+                          autoComplete="off"
+                          inputMode="email"
+                          aria-describedby="recipient-help"
+                        />
+                      </div>
+                      <button
+                        className="add-recipient-button"
+                        type="button"
+                        onClick={() => addRecipients(recipientInput)}
+                        disabled={!recipientInput.trim()}
+                      >
+                        Add
+                      </button>
+                    </div>
+                    <p className="field-help" id="recipient-help">
+                      Press Enter, comma, or semicolon to add. You can also paste a list.
+                    </p>
+                  </div>
+
+                  <label className="form-field" htmlFor="subject">
+                    <span className="field-heading"><span>Subject</span></span>
+                    <input
+                      id="subject"
+                      type="text"
+                      value={subject}
+                      onChange={(event) => setSubject(event.target.value)}
+                      placeholder="What would you like to share?"
+                      required
+                    />
+                  </label>
+
+                  <label className="form-field" htmlFor="message">
+                    <span className="field-heading">
+                      <span>Message</span>
+                      <span className="field-caption">Plain text</span>
+                    </span>
+                    <textarea
+                      id="message"
+                      value={body}
+                      onChange={(event) => setBody(event.target.value)}
+                      placeholder="Write something thoughtful..."
+                      required
+                    />
+                  </label>
+
+                  {notice && (
+                    <div className={`notice ${notice.type}`} role={notice.type === "error" ? "alert" : "status"}>
+                      <span className="notice-icon" aria-hidden="true">{notice.type === "success" ? "OK" : "!"}</span>
+                      <span>{notice.text}</span>
+                    </div>
+                  )}
+
+                  <div className="form-footer">
+                    <span className="recipient-summary">
+                      {recipients.length > 0
+                        ? `${recipients.length} recipient${recipients.length === 1 ? "" : "s"} added`
+                        : "Your message will be sent securely"}
+                    </span>
+                    <button className="primary-button send-button" type="submit" disabled={sending}>
+                      {sending ? (
+                        <><span className="button-spinner" /> Sending...</>
+                      ) : (
+                        <>
+                          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m2 3 16 7-16 7 2.2-6.1L11 10l-6.8-.9L2 3Z" /></svg>
+                          Send message
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              </>
+            )}
+          </div>
+
+          <aside className="side-card">
+            <div className="side-card-illustration" aria-hidden="true">
+              <span className="side-illustration-circle" />
+              <svg viewBox="0 0 48 48">
+                <path d="M10 12.5A3.5 3.5 0 0 1 13.5 9h21a3.5 3.5 0 0 1 3.5 3.5v20a3.5 3.5 0 0 1-3.5 3.5h-21a3.5 3.5 0 0 1-3.5-3.5v-20Zm3 1v.2l11 8.1 11-8.1v-.2a.5.5 0 0 0-.5-.5h-21a.5.5 0 0 0-.5.5Zm22 4-9.2 6.8a3 3 0 0 1-3.6 0L13 17.5v15a.5.5 0 0 0 .5.5h21a.5.5 0 0 0 .5-.5v-15Z" />
+              </svg>
+              <span className="side-sparkle">*</span>
+            </div>
+            <p className="eyebrow">A LITTLE TIP</p>
+            <h3>Make it personal.</h3>
+            <p className="side-description">
+              Add one address at a time, or paste several separated by commas. Each recipient appears as a chip you can remove.
+            </p>
+            <div className="tip-divider" />
+            <div className="tip-footer">
+              <span className="tip-check">OK</span>
+              <span>Only you control when a message is sent.</span>
+            </div>
+          </aside>
+        </section>
+
+        <footer className="page-footer">
+          <span>SMART MAIL</span>
+          <span>Thoughtful email, made simple.</span>
+        </footer>
+      </div>
+    </main>
+  );
+}
