@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, KeyboardEvent, useEffect, useState } from "react";
+import { ATTACHMENT_EXTENSIONS, getAttachmentMimeType, MAX_ATTACHMENT_BYTES } from "@/lib/attachments";
 
 type Status = {
   connected: boolean;
@@ -35,12 +36,19 @@ function mergeRecipients(existing: string[], additions: string[]) {
   return Array.from(recipients.values());
 }
 
+function formatFileSize(size: number) {
+  if (size === 0) return "0 B";
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export default function Home() {
   const [status, setStatus] = useState<Status | null>(null);
   const [recipients, setRecipients] = useState<string[]>([]);
   const [recipientInput, setRecipientInput] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
+  const [attachments, setAttachments] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
 
@@ -73,6 +81,29 @@ export default function Home() {
     }
   }
 
+  function addAttachments(files: FileList | null, input: HTMLInputElement) {
+    const selected = Array.from(files ?? []);
+    input.value = "";
+    if (selected.length === 0) return;
+
+    const supported = selected.filter((file) => getAttachmentMimeType(file.name) !== null);
+    const unsupported = selected.length - supported.length;
+    const nextAttachments = [...attachments, ...supported];
+    const totalBytes = nextAttachments.reduce((total, file) => total + file.size, 0);
+
+    if (totalBytes > MAX_ATTACHMENT_BYTES) {
+      setNotice({ type: "error", text: "Attachments must total 4 MB or less." });
+      return;
+    }
+
+    setAttachments(nextAttachments);
+    setNotice(
+      unsupported > 0
+        ? { type: "error", text: "Use PDF, DOC, DOCX, RTF, or TXT files for attachments." }
+        : null,
+    );
+  }
+
   async function sendEmail(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
@@ -101,20 +132,34 @@ export default function Home() {
     setNotice(null);
 
     try {
+      const formData = new FormData();
+      formData.append("recipients", JSON.stringify(allRecipients));
+      formData.append("subject", subject);
+      formData.append("body", body);
+      for (const file of attachments) {
+        formData.append("attachments", file, file.name);
+      }
+
       const response = await fetch("/api/send", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ recipients: allRecipients, subject, body }),
+        body: formData,
       });
-      const data: { error?: string } = await response.json();
+      const data: { error?: string; sentCount?: number } = await response.json();
 
       if (!response.ok) {
+        if (typeof data.sentCount === "number" && data.sentCount > 0) {
+          setRecipients(allRecipients.slice(Math.min(data.sentCount, allRecipients.length)));
+        }
         setNotice({ type: "error", text: data.error || "Could not send email." });
       } else {
-        setNotice({ type: "success", text: `Your email was sent to ${allRecipients.length} recipient${allRecipients.length === 1 ? "" : "s"}.` });
+        setNotice({
+          type: "success",
+          text: `Sent separately to ${allRecipients.length} recipient${allRecipients.length === 1 ? "" : "s"}${attachments.length > 0 ? ` with ${attachments.length} attachment${attachments.length === 1 ? "" : "s"}` : ""}.`,
+        });
         setRecipients([]);
         setSubject("");
         setBody("");
+        setAttachments([]);
       }
     } catch {
       setNotice({ type: "error", text: "Could not reach the server. Please try again." });
@@ -128,6 +173,7 @@ export default function Home() {
     setStatus({ connected: false, email: null });
     setRecipients([]);
     setRecipientInput("");
+    setAttachments([]);
     setNotice(null);
   }
 
@@ -243,7 +289,7 @@ export default function Home() {
                   <div className="form-field">
                     <div className="field-heading">
                       <label htmlFor="recipients">To</label>
-                      <span className="field-caption">Multiple recipients supported</span>
+                      <span className="field-caption">Sent separately; recipients cannot see each other</span>
                     </div>
                     <div className="recipient-box">
                       <div className="recipient-chips" aria-label="Selected recipients">
@@ -310,6 +356,54 @@ export default function Home() {
                       required
                     />
                   </label>
+
+                  <div className="form-field attachment-field">
+                    <div className="field-heading">
+                      <label htmlFor="attachments">Attachments</label>
+                      <span className="field-caption">{formatFileSize(attachments.reduce((total, file) => total + file.size, 0))} / 4 MB</span>
+                    </div>
+                    <label className="attachment-picker" htmlFor="attachments">
+                      <span className="attachment-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24">
+                          <path d="M12.5 6.5 7 12a3.5 3.5 0 0 0 5 5l7-7a5 5 0 0 0-7.1-7.1l-7.4 7.4a6.5 6.5 0 0 0 9.2 9.2l6-6-1.4-1.4-6 6a4.5 4.5 0 0 1-6.4-6.4l7.4-7.4a3 3 0 0 1 4.2 4.2l-7 7a1.5 1.5 0 0 1-2.1-2.1l5.5-5.5-1.4-1.4Z" />
+                        </svg>
+                      </span>
+                      <span className="attachment-picker-copy">
+                        <strong>Add resume or files</strong>
+                        <span>PDF, DOC, DOCX, RTF, or TXT - 4 MB total max</span>
+                      </span>
+                      <span className="attachment-browse">Browse</span>
+                    </label>
+                    <input
+                      id="attachments"
+                      className="visually-hidden"
+                      type="file"
+                      multiple
+                      accept={ATTACHMENT_EXTENSIONS.join(",")}
+                      onChange={(event) => addAttachments(event.currentTarget.files, event.currentTarget)}
+                    />
+                    {attachments.length > 0 && (
+                      <ul className="attachment-list" aria-label="Selected attachments">
+                        {attachments.map((file, index) => (
+                          <li className="attachment-item" key={`${file.name}-${file.lastModified}-${index}`}>
+                            <span className="file-type-icon" aria-hidden="true">FILE</span>
+                            <span className="attachment-details">
+                              <strong>{file.name}</strong>
+                              <span>{formatFileSize(file.size)}</span>
+                            </span>
+                            <button
+                              className="remove-attachment"
+                              type="button"
+                              aria-label={`Remove ${file.name}`}
+                              onClick={() => setAttachments((current) => current.filter((_, itemIndex) => itemIndex !== index))}
+                            >
+                              x
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
 
                   {notice && (
                     <div className={`notice ${notice.type}`} role={notice.type === "error" ? "alert" : "status"}>
