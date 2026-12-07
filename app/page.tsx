@@ -20,6 +20,80 @@ type ParsedRecipients = {
 
 const EMAIL_PATTERN = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
 
+const MESSAGE_TEMPLATES = [
+  {
+    id: "data-engineer",
+    label: "Data Engineer - 1.5 years",
+    subjects: [
+      "Application for Data Engineer Opportunities",
+      "Referral Request: Data Engineer Opportunities",
+      "Data Engineer | 1.5 Years of Experience",
+    ],
+    body: `Hello,
+
+I hope you are doing well.
+
+I am reaching out to explore potential Data Engineer opportunities at your organization. I have nearly 1.5 years of experience in Data Engineering and am currently working at Infosys as a Digital Specialist Programmer.
+
+I have hands-on experience with Python, SQL, PySpark, Databricks, Azure Data Factory, and building ETL/ELT pipelines.
+
+I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. I have attached my updated resume for your reference.
+
+Thank you for your time and support. I really appreciate your consideration.
+
+Best regards,
+Padavala Sai`,
+  },
+  {
+    id: "sde",
+    label: "Software Development Engineer (SDE-1) - 1.5 years",
+    subjects: [
+      "Application for SDE-1 Opportunities",
+      "Referral Request: SDE-1 Opportunities",
+      "Software Development Engineer (SDE-1) | 1.5 Years of Experience",
+    ],
+    body: `Hello,
+
+I hope you are doing well.
+
+I am reaching out to explore potential Software Development Engineer (SDE-1) opportunities at your organization. I have nearly 1.5 years of experience and am currently working at Infosys as a Digital Specialist Programmer.
+
+I have hands-on experience with Python, JavaScript, TypeScript, Node.js, REST APIs, SQL, and database management. I also have a strong foundation in Data Structures and Algorithms, problem-solving, and software engineering concepts.
+
+I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. I have attached my updated resume for your reference.
+
+Thank you for your time and support. I really appreciate your consideration.
+
+Best regards,
+Padavala Sai`,
+  },
+  {
+    id: "ai-ml",
+    label: "AI/ML Engineer - 1 year",
+    subjects: [
+      "Application for AI/ML Engineer Opportunities",
+      "Referral Request: AI/ML Opportunities",
+      "AI/ML Engineer | 1 Year of Experience",
+    ],
+    body: `Hello,
+
+I hope you are doing well.
+
+I am reaching out to explore potential AI/ML opportunities at your organization. I have 1 year of experience in AI/ML.
+
+My relevant skills, tools, and project experience include: [add your AI/ML skills, tools, and project highlights].
+
+I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. I have attached my updated resume for your reference.
+
+Thank you for your time and support. I really appreciate your consideration.
+
+Best regards,
+Korada Jawahar Naidu`,
+  },
+] as const;
+
+type MessageTemplateId = (typeof MESSAGE_TEMPLATES)[number]["id"];
+
 function parseRecipients(value: string): ParsedRecipients {
   const addresses = value.split(/[,\s;]+/).filter(Boolean);
   return {
@@ -48,6 +122,7 @@ export default function Home() {
   const [recipientInput, setRecipientInput] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
+  const [selectedTemplateId, setSelectedTemplateId] = useState<MessageTemplateId | "">("");
   const [attachments, setAttachments] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -78,6 +153,15 @@ export default function Home() {
       addRecipients(recipientInput);
     } else if (event.key === "Backspace" && recipientInput.length === 0 && recipients.length > 0) {
       setRecipients((current) => current.slice(0, -1));
+    }
+  }
+
+  function applyTemplate(templateId: MessageTemplateId | "") {
+    setSelectedTemplateId(templateId);
+    const template = MESSAGE_TEMPLATES.find((item) => item.id === templateId);
+    if (template) {
+      setSubject(template.subjects[0]);
+      setBody(template.body);
     }
   }
 
@@ -159,6 +243,7 @@ export default function Home() {
         setRecipients([]);
         setSubject("");
         setBody("");
+        setSelectedTemplateId("");
         setAttachments([]);
       }
     } catch {
@@ -176,6 +261,8 @@ export default function Home() {
     setAttachments([]);
     setNotice(null);
   }
+
+  const selectedTemplate = MESSAGE_TEMPLATES.find((template) => template.id === selectedTemplateId);
 
   return (
     <main className="app-shell">
@@ -329,6 +416,45 @@ export default function Home() {
                     <p className="field-help" id="recipient-help">
                       Press Enter, comma, or semicolon to add. You can also paste a list.
                     </p>
+                  </div>
+
+                  <div className="form-field">
+                    <div className="field-heading">
+                      <label htmlFor="role-template">Role template</label>
+                      <span className="field-caption">Fills the subject and message</span>
+                    </div>
+                    <select
+                      id="role-template"
+                      value={selectedTemplateId}
+                      onChange={(event) => {
+                        const selected = MESSAGE_TEMPLATES.find((template) => template.id === event.target.value);
+                        applyTemplate(selected?.id ?? "");
+                      }}
+                    >
+                      <option value="">Choose a role template...</option>
+                      {MESSAGE_TEMPLATES.map((template) => (
+                        <option key={template.id} value={template.id}>{template.label}</option>
+                      ))}
+                    </select>
+                    {selectedTemplate && (
+                      <div className="subject-suggestions">
+                        <span className="suggestion-label">Subject suggestions</span>
+                        <div className="subject-suggestion-list">
+                          {selectedTemplate.subjects.map((suggestion) => (
+                            <button
+                              className="subject-suggestion"
+                              key={suggestion}
+                              type="button"
+                              aria-pressed={subject === suggestion}
+                              onClick={() => setSubject(suggestion)}
+                            >
+                              {suggestion}
+                            </button>
+                          ))}
+                        </div>
+                        <p className="field-help">Choose a subject, then edit the message to fit the recipient.</p>
+                      </div>
+                    )}
                   </div>
 
                   <label className="form-field" htmlFor="subject">
