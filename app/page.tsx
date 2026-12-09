@@ -18,6 +18,40 @@ type ParsedRecipients = {
   invalid: string[];
 };
 
+type HunterLead = {
+  name: string;
+  position: string;
+  email: string;
+  type: string;
+  verificationStatus: string;
+  confidence: number | null;
+  provenance: string;
+};
+
+type HunterSearchResponse = {
+  domain?: string;
+  organization?: string;
+  results?: HunterLead[];
+  error?: string;
+  cacheSaved?: boolean;
+  pagesScanned?: number;
+  skippedExisting?: number;
+  exhausted?: boolean;
+  excludePreviouslyShown?: boolean;
+  warning?: string | null;
+};
+
+type HunterApiKeyOption = {
+  id: string;
+  label: string;
+  configured?: boolean;
+};
+
+const HUNTER_API_KEY_OPTIONS: HunterApiKeyOption[] = [
+  { id: "jawahar", label: "Jawahar Hunter key" },
+  { id: "sai", label: "Sai Hunter key" },
+];
+
 const EMAIL_PATTERN = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
 
 const MESSAGE_TEMPLATES = [
@@ -42,7 +76,10 @@ I would be grateful if you could let me know about any suitable openings or cons
 Thank you for your time and support. I really appreciate your consideration.
 
 Best regards,
-Padavala Sai`,
+Padavala Sai
+Data Engineer
+Phone: 8519960659
+LinkedIn: https://www.linkedin.com/in/padavala-sai/`,
   },
   {
     id: "sde",
@@ -65,30 +102,37 @@ I would be grateful if you could let me know about any suitable openings or cons
 Thank you for your time and support. I really appreciate your consideration.
 
 Best regards,
-Padavala Sai`,
+Padavala Sai
+Software Engineer
+Phone: 8519960659
+LinkedIn: https://www.linkedin.com/in/padavala-sai/`,
   },
   {
     id: "ai-ml",
-    label: "AI/ML Engineer - 1 year",
+    label: "Machine Learning Engineer - 1.5+ years",
     subjects: [
-      "Application for AI/ML Engineer Opportunities",
-      "Referral Request: AI/ML Opportunities",
-      "AI/ML Engineer | 1 Year of Experience",
+      "Application for Machine Learning Engineer Opportunities",
+      "Referral Request: Machine Learning Engineer Opportunities",
+      "Machine Learning Engineer | 1.5+ Years of Experience",
     ],
-    body: `Hello,
+    body: `Hi,
 
 I hope you are doing well.
 
-I am reaching out to explore potential AI/ML opportunities at your organization. I have 1 year of experience in AI/ML.
+I came across your profile and noticed that you are currently working at [Company Name]. I am reaching out to enquire about potential Machine Learning Engineer opportunities at your organization.
 
-My relevant skills, tools, and project experience include: [add your AI/ML skills, tools, and project highlights].
+I have 1.5+ years of experience in Machine Learning and Computer Vision and am currently working as a Machine Learning Engineer at Track3D. My technical expertise includes Python, PyTorch, Deep Learning, Computer Vision, Transformers, and Generative AI.
 
-I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. I have attached my updated resume for your reference.
+I would be grateful if you could consider referring me for any relevant openings at your organization. I have attached my resume for your reference.
 
-Thank you for your time and support. I really appreciate your consideration.
+Thank you for your time and consideration. I look forward to hearing from you.
 
 Best regards,
-Korada Jawahar Naidu`,
+Jawahar Naidu Korada
+Machine Learning Engineer
+Phone: +91 7989842980
+Email: jawaharnaidukorada2004@gmail.com
+LinkedIn: https://www.linkedin.com/in/jawaharnaidu8/`,
   },
 ] as const;
 
@@ -116,6 +160,12 @@ function formatFileSize(size: number) {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function csvCell(value: string | number | null) {
+  const text = String(value ?? "");
+  const safeText = /^[\t\r\n ]*[=+\-@]/.test(text) ? `'${text}` : text;
+  return `"${safeText.replace(/"/g, '""')}"`;
+}
+
 export default function Home() {
   const [status, setStatus] = useState<Status | null>(null);
   const [recipients, setRecipients] = useState<string[]>([]);
@@ -126,12 +176,42 @@ export default function Home() {
   const [attachments, setAttachments] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [hunterDomain, setHunterDomain] = useState("");
+  const [hunterJobTitle, setHunterJobTitle] = useState("");
+  const [hunterVerificationStatus, setHunterVerificationStatus] = useState("");
+  const [hunterApiKeys, setHunterApiKeys] = useState<HunterApiKeyOption[]>(HUNTER_API_KEY_OPTIONS);
+  const [hunterKeyId, setHunterKeyId] = useState("jawahar");
+  const [hunterExcludePreviouslyShown, setHunterExcludePreviouslyShown] = useState(true);
+  const [hunterOrganization, setHunterOrganization] = useState("");
+  const [hunterResults, setHunterResults] = useState<HunterLead[]>([]);
+  const [hunterSearching, setHunterSearching] = useState(false);
+  const [hunterSearched, setHunterSearched] = useState(false);
+  const [hunterError, setHunterError] = useState("");
+  const [hunterMessage, setHunterMessage] = useState("");
+  const [hunterRecipientMessage, setHunterRecipientMessage] = useState("");
+  const [hunterClearing, setHunterClearing] = useState(false);
 
   useEffect(() => {
     fetch("/api/status")
       .then((response) => response.json())
       .then(setStatus)
       .catch(() => setStatus({ connected: false, email: null }));
+  }, []);
+
+  useEffect(() => {
+    fetch("/api/hunter/search")
+      .then(async (response) => {
+        const data: { keys?: HunterApiKeyOption[]; defaultKeyId?: string; error?: string } = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not load Hunter API key options.");
+        const keys = Array.isArray(data.keys) ? data.keys : [];
+        setHunterApiKeys(keys);
+        setHunterKeyId((current) => keys.some((key) => key.id === current)
+          ? current
+          : data.defaultKeyId || "jawahar");
+      })
+      .catch((error: unknown) => {
+        setHunterError(error instanceof Error ? error.message : "Could not load Hunter API key options.");
+      });
   }, []);
 
   function addRecipients(value: string) {
@@ -260,6 +340,151 @@ export default function Home() {
     setRecipientInput("");
     setAttachments([]);
     setNotice(null);
+    setHunterResults([]);
+    setHunterOrganization("");
+    setHunterSearched(false);
+    setHunterMessage("");
+    setHunterRecipientMessage("");
+    setHunterError("");
+  }
+
+  async function loadHunterSearch() {
+    setHunterSearching(true);
+    setHunterError("");
+    setHunterMessage("");
+    setHunterRecipientMessage("");
+    setHunterSearched(false);
+    setHunterOrganization("");
+    setHunterResults([]);
+
+    try {
+      const response = await fetch("/api/hunter/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          domain: hunterDomain,
+          jobTitle: hunterJobTitle,
+          verificationStatus: hunterVerificationStatus,
+          hunterKeyId,
+          excludePreviouslyShown: hunterExcludePreviouslyShown,
+        }),
+      });
+      const data: HunterSearchResponse = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || "Hunter search failed.");
+      }
+
+      setHunterOrganization(data.organization || data.domain || hunterDomain);
+      setHunterResults(data.results || []);
+      setHunterSearched(true);
+      const resultCount = data.results?.length || 0;
+      const pagesScanned = data.pagesScanned || 0;
+      const skippedExisting = data.skippedExisting || 0;
+      const summary = resultCount > 0
+        ? `Found ${resultCount} ${hunterExcludePreviouslyShown ? "new email" : "email"}${resultCount === 1 ? "" : "s"}.`
+        : data.exhausted
+          ? hunterExcludePreviouslyShown
+            ? "No new emails remain for this search."
+            : "No matching emails remain for this search."
+          : "No new emails were found.";
+      const details = hunterExcludePreviouslyShown
+        ? `Scanned ${pagesScanned} Hunter page${pagesScanned === 1 ? "" : "s"} and skipped ${skippedExisting} previously shown email${skippedExisting === 1 ? "" : "s"}.`
+        : `Scanned ${pagesScanned} Hunter page${pagesScanned === 1 ? "" : "s"}; previously shown emails were allowed.`;
+      setHunterMessage([summary, details, data.warning].filter(Boolean).join(" "));
+    } catch (error) {
+      setHunterError(error instanceof Error ? error.message : "Could not complete the Hunter search.");
+    } finally {
+      setHunterSearching(false);
+    }
+  }
+
+  async function searchHunter(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await loadHunterSearch();
+  }
+
+  function refreshHunterSearch() {
+    if (window.confirm("Search Hunter for more results? This may scan multiple pages and use additional credits.")) {
+      void loadHunterSearch();
+    }
+  }
+
+  async function clearHunterCache() {
+    if (!window.confirm("Clear search positions and previously shown emails for your connected Google account? Old emails may appear again.")) return;
+
+    setHunterClearing(true);
+    setHunterError("");
+    setHunterMessage("");
+    setHunterRecipientMessage("");
+    try {
+      const response = await fetch("/api/hunter/search", { method: "DELETE" });
+      const data: { error?: string } = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not clear saved searches.");
+
+      setHunterResults([]);
+      setHunterSearched(false);
+      setHunterOrganization("");
+      setHunterMessage("Search positions and previously shown emails cleared for your Google account.");
+    } catch (error) {
+      setHunterError(error instanceof Error ? error.message : "Could not clear saved searches.");
+    } finally {
+      setHunterClearing(false);
+    }
+  }
+
+  function addHunterLeadToRecipients(email: string) {
+    if (!EMAIL_PATTERN.test(email)) return;
+    if (recipients.some((recipient) => recipient.toLowerCase() === email.toLowerCase())) {
+      setHunterRecipientMessage(`${email} is already in the recipient list.`);
+      return;
+    }
+    setRecipients((current) => mergeRecipients(current, [email]));
+    setHunterRecipientMessage(`Added ${email} to the recipient list.`);
+  }
+
+  function addAllHunterLeadsToRecipients() {
+    const emails = Array.from(new Set(
+      hunterResults.map((lead) => lead.email).filter((email) => EMAIL_PATTERN.test(email)),
+    ));
+    const existing = new Set(recipients.map((email) => email.toLowerCase()));
+    const addedCount = emails.filter((email) => !existing.has(email.toLowerCase())).length;
+
+    setRecipients((current) => mergeRecipients(current, emails));
+    setHunterRecipientMessage(
+      addedCount > 0
+        ? `Added ${addedCount} new email${addedCount === 1 ? "" : "s"} to the recipient list.`
+        : "All search results are already in the recipient list.",
+    );
+  }
+
+  function isHunterLeadAdded(email: string) {
+    return recipients.some((recipient) => recipient.toLowerCase() === email.toLowerCase());
+  }
+
+  function downloadHunterCsv() {
+    const headers = ["Name", "Job title", "Email", "Type", "Verification status", "Confidence", "Provenance"];
+    const rows = hunterResults.map((lead) => [
+      lead.name,
+      lead.position,
+      lead.email,
+      lead.type,
+      lead.verificationStatus,
+      lead.confidence,
+      lead.provenance,
+    ]);
+    const csv = `\uFEFF${[headers, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n")}`;
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const fileDomain = hunterDomain.trim().toLowerCase().replace(/[^a-z0-9.-]+/g, "-") || "company";
+
+    link.href = url;
+    link.download = `hunter-${fileDomain}-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   const selectedTemplate = MESSAGE_TEMPLATES.find((template) => template.id === selectedTemplateId);
@@ -579,6 +804,184 @@ export default function Home() {
               <span>Only you control when a message is sent.</span>
             </div>
           </aside>
+        </section>
+
+        <section className="hunter-card" aria-labelledby="hunter-title">
+          <div className="hunter-heading">
+            <div>
+              <p className="eyebrow">HUNTER.IO DOMAIN SEARCH</p>
+              <h2 id="hunter-title">Find professional emails</h2>
+              <p className="hunter-description">
+                Search a company domain and role, optionally skip emails already shown for your Google account, and add contacts to the composer.
+              </p>
+            </div>
+            <div className="hunter-header-actions">
+              {status?.connected && (
+                <button className="clear-cache-button" type="button" onClick={clearHunterCache} disabled={hunterClearing || hunterSearching}>
+                  {hunterClearing ? "Clearing..." : "Clear shown email history"}
+                </button>
+              )}
+              {hunterResults.length > 0 && (
+                <button className="export-button" type="button" onClick={downloadHunterCsv}>
+                  Download Excel-compatible CSV
+                </button>
+              )}
+            </div>
+          </div>
+
+          <form className="hunter-search-form" onSubmit={searchHunter}>
+            <label className="form-field" htmlFor="hunter-domain">
+              <span className="field-heading"><span>Company domain</span></span>
+              <input
+                id="hunter-domain"
+                type="text"
+                value={hunterDomain}
+                onChange={(event) => setHunterDomain(event.target.value)}
+                placeholder="example.com"
+                autoComplete="url"
+                required
+              />
+            </label>
+            <label className="form-field" htmlFor="hunter-job-title">
+              <span className="field-heading"><span>Job title (optional)</span></span>
+              <input
+                id="hunter-job-title"
+                type="text"
+                value={hunterJobTitle}
+                onChange={(event) => setHunterJobTitle(event.target.value)}
+                placeholder="Data Engineer"
+                maxLength={100}
+              />
+            </label>
+            <label className="form-field" htmlFor="hunter-verification">
+              <span className="field-heading"><span>Verification status</span></span>
+              <select
+                id="hunter-verification"
+                value={hunterVerificationStatus}
+                onChange={(event) => setHunterVerificationStatus(event.target.value)}
+              >
+                <option value="">Any status</option>
+                <option value="valid">Valid</option>
+                <option value="accept_all">Accept-all</option>
+                <option value="unknown">Unknown</option>
+              </select>
+            </label>
+            <label className="form-field" htmlFor="hunter-api-key">
+              <span className="field-heading"><span>Hunter account</span></span>
+              <select
+                id="hunter-api-key"
+                value={hunterKeyId}
+                onChange={(event) => setHunterKeyId(event.target.value)}
+                required
+              >
+                {hunterApiKeys.map((key) => (
+                  <option key={key.id} value={key.id}>
+                    {key.label}{key.configured === false ? " (not configured)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button className="primary-button hunter-search-button" type="submit" disabled={hunterSearching || hunterClearing || !status?.connected || !hunterKeyId}>
+              {hunterSearching ? "Searching..." : "Search Hunter"}
+            </button>
+          </form>
+
+          <label className="hunter-dedupe-toggle">
+            <input
+              type="checkbox"
+              checked={hunterExcludePreviouslyShown}
+              disabled={hunterSearching || hunterClearing}
+              onChange={(event) => setHunterExcludePreviouslyShown(event.target.checked)}
+            />
+            <span>Exclude previously shown emails</span>
+          </label>
+
+          <p className="hunter-usage-note">
+            {status?.connected
+              ? hunterExcludePreviouslyShown
+                ? "Up to 10 new results per search. Hunter pages through results until 10 unseen emails are found or the list is exhausted; this may use credits."
+                : "Up to 10 results per search. Previously shown emails may appear again. Hunter may scan multiple pages and use credits."
+              : "Connect Gmail above before searching. Previously shown emails are tracked per Google account."}
+          </p>
+
+          {hunterError && <p className="hunter-error" role="alert">{hunterError}</p>}
+          {hunterMessage && <p className="hunter-cache-message" role="status">{hunterMessage}</p>}
+
+          {hunterSearched && hunterResults.length === 0 && (
+            <p className="hunter-empty-state">
+              {hunterExcludePreviouslyShown
+                ? "No new email addresses were found. Previously shown emails are filtered out."
+                : "No matching email addresses were found for this search."}
+            </p>
+          )}
+
+          {hunterResults.length > 0 && (
+            <div className="hunter-results">
+              <div className="hunter-results-heading">
+                <strong>{hunterResults.length} result{hunterResults.length === 1 ? "" : "s"}</strong>
+                <span>{hunterOrganization || hunterDomain}</span>
+              </div>
+              <div className="hunter-result-actions">
+                <button
+                  className="add-all-button"
+                  type="button"
+                  onClick={addAllHunterLeadsToRecipients}
+                  disabled={hunterResults.every((lead) => isHunterLeadAdded(lead.email))}
+                >
+                  Add all to recipients
+                </button>
+                <button
+                  className="refresh-search-button"
+                  type="button"
+                  onClick={refreshHunterSearch}
+                  disabled={hunterSearching}
+                >
+                  {hunterSearching
+                    ? "Searching..."
+                    : hunterExcludePreviouslyShown ? "Find more new results" : "Find more results"}
+                </button>
+              </div>
+              {hunterRecipientMessage && <p className="hunter-recipient-message" role="status">{hunterRecipientMessage}</p>}
+              <div className="hunter-table-wrap">
+                <table className="hunter-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Name</th>
+                      <th scope="col">Job title</th>
+                      <th scope="col">Email</th>
+                      <th scope="col">Type</th>
+                      <th scope="col">Verification</th>
+                      <th scope="col">Confidence</th>
+                      <th scope="col">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {hunterResults.map((lead) => (
+                      <tr key={lead.email}>
+                        <td>{lead.name}</td>
+                        <td>{lead.position || "Not listed"}</td>
+                        <td><a href={`mailto:${lead.email}`}>{lead.email}</a></td>
+                        <td>{lead.type}</td>
+                        <td><span className="verification-pill">{lead.verificationStatus.replace(/_/g, " ")}</span></td>
+                        <td>{lead.confidence === null ? "—" : `${lead.confidence}%`}</td>
+                        <td>
+                          <button
+                            className="add-lead-button"
+                            type="button"
+                            onClick={() => addHunterLeadToRecipients(lead.email)}
+                            disabled={isHunterLeadAdded(lead.email)}
+                            aria-label={`Add ${lead.email} to recipients`}
+                          >
+                            {isHunterLeadAdded(lead.email) ? "Added" : "Add"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </section>
 
         <footer className="page-footer">
