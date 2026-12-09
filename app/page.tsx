@@ -109,29 +109,37 @@ LinkedIn: https://www.linkedin.com/in/padavala-sai/`,
   },
   {
     id: "ai-ml",
-    label: "Machine Learning Engineer - 1.5+ years",
+    label: "AI/ML Engineer - 1.5+ years",
     subjects: [
-      "Application for Machine Learning Engineer Opportunities",
-      "Referral Request: Machine Learning Engineer Opportunities",
-      "Machine Learning Engineer | 1.5+ Years of Experience",
+      "Referral Request – AI/ML Engineer Opportunities | Immediate Joiner",
+      "Application for AI/ML Engineer Opportunities",
+      "AI/ML Engineer | 1.5+ Years of Experience",
     ],
     body: `Hi,
 
 I hope you are doing well.
 
-I came across your profile and noticed that you are currently working at [Company Name]. I am reaching out to enquire about potential Machine Learning Engineer opportunities at your organization.
+I am reaching out to explore potential AI/ML Engineer opportunities at your organization.
 
-I have 1.5+ years of experience in Machine Learning and Computer Vision and am currently working as a Machine Learning Engineer at Track3D. My technical expertise includes Python, PyTorch, Deep Learning, Computer Vision, Transformers, and Generative AI.
+I have 1.5+ years of experience in Machine Learning and Computer Vision and am currently working as a Machine Learning Engineer at Track3D.
 
-I would be grateful if you could consider referring me for any relevant openings at your organization. I have attached my resume for your reference.
+My technical expertise includes Python, PyTorch, Machine Learning, Deep Learning, Computer Vision, NLP, Transformers, Generative AI, Large Language Models (LLMs), RAG, Embedding Models, Vector Databases, LoRA Fine-tuning, FastAPI, and Docker.
+
+I have hands-on experience in developing, fine-tuning, evaluating, and deploying AI/ML models and building end-to-end solutions for real-world applications.
+
+I am actively seeking new opportunities and am available to join immediately.
+
+I would be grateful if you could consider my profile for any relevant AI Engineer, Machine Learning Engineer, Generative AI Engineer, or Computer Vision Engineer openings at your organization.
+
+I have attached my resume for your reference.
 
 Thank you for your time and consideration. I look forward to hearing from you.
 
 Best regards,
 Jawahar Naidu Korada
-Machine Learning Engineer
-Phone: +91 7989842980
-Email: jawaharnaidukorada2004@gmail.com
+AI/ML Engineer
++91-7989842980
+jawaharnaidukorada2004@gmail.com
 LinkedIn: https://www.linkedin.com/in/jawaharnaidu8/`,
   },
 ] as const;
