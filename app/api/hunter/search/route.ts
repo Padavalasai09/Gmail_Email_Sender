@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { oauth2_v2 } from "googleapis/build/src/apis/oauth2";
-import { createOAuthClient } from "@/lib/google";
+import { getEmailSearchCacheUrl, getEmailSearchSeenEmailsUrl } from "@/lib/email-search-history";
+import { getGoogleAccountEmail } from "@/lib/google-session";
+import { getSupabaseConfig, getSupabaseHeaders } from "@/lib/supabase-rest";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const VERIFICATION_STATUSES = new Set(["valid", "accept_all", "unknown"]);
-const HUNTER_PAGE_SIZE = 10;
+const HUNTER_API_PAGE_SIZE = 10;
+const HUNTER_RESULT_BATCH_SIZE = 20;
 const HUNTER_API_KEY_OPTIONS = [
   {
     id: "jawahar",
@@ -31,12 +33,6 @@ type HunterLead = {
   provenance: string;
 };
 
-type SupabaseConfig = {
-  url: string;
-  apiKey: string;
-  legacyServiceRoleKey?: string;
-};
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -50,105 +46,12 @@ function getConfiguredHunterKeys() {
   });
 }
 
-async function getGoogleAccountEmail(request: NextRequest): Promise<{ email: string } | { response: NextResponse }> {
-  const rawSession = request.cookies.get("gmail_session")?.value;
-  if (!rawSession) {
-    return { response: NextResponse.json({ error: "Connect Gmail before searching." }, { status: 401 }) };
-  }
-
-  let session: unknown;
-  try {
-    session = JSON.parse(Buffer.from(rawSession, "base64").toString("utf8"));
-  } catch {
-    return { response: NextResponse.json({ error: "Your Gmail session is invalid. Please reconnect." }, { status: 401 }) };
-  }
-  if (!isRecord(session)) {
-    return { response: NextResponse.json({ error: "Your Gmail session is invalid. Please reconnect." }, { status: 401 }) };
-  }
-
-  const accessToken = typeof session.access_token === "string" ? session.access_token : undefined;
-  const refreshToken = typeof session.refresh_token === "string" ? session.refresh_token : undefined;
-  if (!accessToken && !refreshToken) {
-    return { response: NextResponse.json({ error: "Connect Gmail before searching." }, { status: 401 }) };
-  }
-
-  try {
-    const oauth2 = createOAuthClient();
-    oauth2.setCredentials({
-      access_token: accessToken,
-      refresh_token: refreshToken,
-      expiry_date: typeof session.expiry_date === "number" ? session.expiry_date : undefined,
-    });
-    const identity = await new oauth2_v2.Oauth2({ auth: oauth2 }).userinfo.get();
-    const email = identity.data.email?.trim().toLowerCase();
-    if (email) return { email };
-  } catch {
-    return {
-      response: NextResponse.json({ error: "Could not verify your Gmail session. Please reconnect and try again." }, { status: 401 }),
-    };
-  }
-
-  return {
-    response: NextResponse.json({ error: "Google did not return an account email. Please reconnect Gmail." }, { status: 401 }),
-  };
-}
-
 export async function GET() {
   const keys = getConfiguredHunterKeys();
   return NextResponse.json({
     keys: keys.map(({ id, label, apiKey }) => ({ id, label, configured: Boolean(apiKey) })),
     defaultKeyId: "jawahar",
   });
-}
-
-function getSupabaseConfig(): SupabaseConfig | null {
-  const url = process.env.SUPABASE_URL?.trim().replace(/\/+$/, "");
-  const secretKey = process.env.SUPABASE_SECRET_KEY?.trim();
-  const legacyServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  const apiKey = secretKey || legacyServiceRoleKey;
-  if (!url || !apiKey) return null;
-
-  try {
-    const parsedUrl = new URL(url);
-    if (parsedUrl.protocol !== "https:" && parsedUrl.hostname !== "localhost") return null;
-  } catch {
-    return null;
-  }
-
-  return {
-    url,
-    apiKey,
-    ...(secretKey ? {} : { legacyServiceRoleKey }),
-  };
-}
-
-function getSupabaseHeaders(config: SupabaseConfig, extraHeaders: Record<string, string> = {}) {
-  return {
-    Accept: "application/json",
-    apikey: config.apiKey,
-    ...(config.legacyServiceRoleKey
-      ? { Authorization: `Bearer ${config.legacyServiceRoleKey}` }
-      : {}),
-    ...extraHeaders,
-  };
-}
-
-function getCacheUrl(config: SupabaseConfig, email: string, cacheKey?: string) {
-  const url = new URL(`${config.url}/rest/v1/hunter_search_cache`);
-  url.searchParams.set("user_email", `eq.${email}`);
-  if (cacheKey) url.searchParams.set("cache_key", `eq.${cacheKey}`);
-  return url;
-}
-
-function getSeenEmailsUrl(config: SupabaseConfig, userEmail: string, emails?: string[]) {
-  const url = new URL(`${config.url}/rest/v1/hunter_seen_emails`);
-  url.searchParams.set("user_email", `eq.${userEmail}`);
-  if (emails) {
-    url.searchParams.set("select", "email");
-    const values = emails.map((email) => `"${email.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`);
-    url.searchParams.set("email", `in.(${values.join(",")})`);
-  }
-  return url;
 }
 
 function mapHunterLeads(value: unknown): HunterLead[] | null {
@@ -267,7 +170,7 @@ export async function POST(request: NextRequest) {
   const cacheParts = [domain, jobTitle.toLowerCase(), verificationStatus, hunterKeyId];
   if (!excludePreviouslyShown) cacheParts.push("include-previously-shown");
   const cacheKey = createHash("sha256").update(JSON.stringify(cacheParts)).digest("hex");
-  const cacheUrl = getCacheUrl(supabase, account.email, cacheKey);
+  const cacheUrl = getEmailSearchCacheUrl(supabase, account.email, cacheKey);
   cacheUrl.searchParams.set("select", "next_offset,organization");
 
   let cacheResponse: Response;
@@ -313,10 +216,10 @@ export async function POST(request: NextRequest) {
   let exhausted = false;
   let warning: string | null = null;
 
-  while (results.length < HUNTER_PAGE_SIZE && !exhausted) {
+  while (results.length < HUNTER_RESULT_BATCH_SIZE && !exhausted) {
     const url = new URL("https://api.hunter.io/v2/domain-search");
     url.searchParams.set("domain", domain);
-    url.searchParams.set("limit", String(HUNTER_PAGE_SIZE));
+    url.searchParams.set("limit", String(HUNTER_API_PAGE_SIZE));
     url.searchParams.set("offset", String(offset));
     if (jobTitle) url.searchParams.set("job_titles", jobTitle);
     if (verificationStatus) url.searchParams.set("verification_status", verificationStatus);
@@ -391,7 +294,7 @@ export async function POST(request: NextRequest) {
         const candidateEmails = Array.from(new Set(pageLeads.map((lead) => lead.email.toLowerCase())));
         let seenResponse: Response;
         try {
-          seenResponse = await fetch(getSeenEmailsUrl(supabase, account.email, candidateEmails), {
+          seenResponse = await fetch(getEmailSearchSeenEmailsUrl(supabase, account.email, candidateEmails), {
             headers: getSupabaseHeaders(supabase),
             cache: "no-store",
             signal: AbortSignal.timeout(10_000),
@@ -430,7 +333,7 @@ export async function POST(request: NextRequest) {
           skippedExisting += 1;
           continue;
         }
-        if (results.length < HUNTER_PAGE_SIZE) {
+        if (results.length < HUNTER_RESULT_BATCH_SIZE) {
           results.push(lead);
           resultEmailKeys.add(emailKey);
         }
@@ -444,12 +347,12 @@ export async function POST(request: NextRequest) {
     exhausted = rawEmails.length === 0
       || (totalResults !== null
         ? offset >= totalResults
-        : rawEmails.length < HUNTER_PAGE_SIZE);
+        : rawEmails.length < HUNTER_API_PAGE_SIZE);
   }
 
   const updatedAt = new Date().toISOString();
   if (results.length > 0) {
-    const seenUpsertUrl = new URL(`${supabase.url}/rest/v1/hunter_seen_emails`);
+    const seenUpsertUrl = getEmailSearchSeenEmailsUrl(supabase, account.email);
     seenUpsertUrl.searchParams.set("on_conflict", "user_email,email");
     try {
       const seenSaveResponse = await fetch(seenUpsertUrl, {
@@ -491,7 +394,7 @@ export async function POST(request: NextRequest) {
     next_offset: offset,
     updated_at: updatedAt,
   };
-  const upsertUrl = new URL(`${supabase.url}/rest/v1/hunter_search_cache`);
+  const upsertUrl = getEmailSearchCacheUrl(supabase, account.email);
   upsertUrl.searchParams.set("on_conflict", "user_email,cache_key");
 
   let cacheSaved = false;
@@ -548,7 +451,7 @@ export async function DELETE(request: NextRequest) {
   }
 
   try {
-    const cacheResponse = await fetch(getCacheUrl(supabase, account.email), {
+    const cacheResponse = await fetch(getEmailSearchCacheUrl(supabase, account.email), {
       method: "DELETE",
       headers: getSupabaseHeaders(supabase, { Prefer: "return=minimal" }),
       cache: "no-store",
@@ -559,7 +462,7 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "Could not clear search progress from Supabase." }, { status: 502 });
     }
 
-    const seenResponse = await fetch(getSeenEmailsUrl(supabase, account.email), {
+    const seenResponse = await fetch(getEmailSearchSeenEmailsUrl(supabase, account.email), {
       method: "DELETE",
       headers: getSupabaseHeaders(supabase, { Prefer: "return=minimal" }),
       cache: "no-store",

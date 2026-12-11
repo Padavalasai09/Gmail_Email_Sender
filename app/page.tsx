@@ -2,6 +2,8 @@
 
 import { FormEvent, KeyboardEvent, useEffect, useState } from "react";
 import { ATTACHMENT_EXTENSIONS, getAttachmentMimeType, MAX_ATTACHMENT_BYTES } from "@/lib/attachments";
+import WorkspaceNav from "@/app/components/workspace-nav";
+import { loadRecipients, OutreachRole, saveRecipients } from "@/lib/outreach";
 
 type Status = {
   connected: boolean;
@@ -11,6 +13,12 @@ type Status = {
 type Notice = {
   type: "success" | "error";
   text: string;
+};
+
+type RepeatSendPrompt = {
+  previouslySent: string[];
+  newRecipients: string[];
+  resendRecipients: string[];
 };
 
 type ParsedRecipients = {
@@ -53,6 +61,7 @@ const HUNTER_API_KEY_OPTIONS: HunterApiKeyOption[] = [
 ];
 
 const EMAIL_PATTERN = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+const CONFETTI_COLORS = ["#6b9ce7", "#70cdb4", "#f0bb62", "#e98791", "#a58be3"];
 
 const MESSAGE_TEMPLATES = [
   {
@@ -176,14 +185,20 @@ function csvCell(value: string | number | null) {
 
 export default function Home() {
   const [status, setStatus] = useState<Status | null>(null);
+  const [roleId, setRoleId] = useState<OutreachRole>("data-engineer");
   const [recipients, setRecipients] = useState<string[]>([]);
+  const [recipientsLoaded, setRecipientsLoaded] = useState(false);
   const [recipientInput, setRecipientInput] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [selectedTemplateId, setSelectedTemplateId] = useState<MessageTemplateId | "">("");
   const [attachments, setAttachments] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
+  const [aiRephrasing, setAiRephrasing] = useState(false);
+  const [aiError, setAiError] = useState("");
+  const [celebrationCount, setCelebrationCount] = useState<number | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [repeatSendPrompt, setRepeatSendPrompt] = useState<RepeatSendPrompt | null>(null);
   const [hunterDomain, setHunterDomain] = useState("");
   const [hunterJobTitle, setHunterJobTitle] = useState("");
   const [hunterVerificationStatus, setHunterVerificationStatus] = useState("");
@@ -192,12 +207,29 @@ export default function Home() {
   const [hunterExcludePreviouslyShown, setHunterExcludePreviouslyShown] = useState(true);
   const [hunterOrganization, setHunterOrganization] = useState("");
   const [hunterResults, setHunterResults] = useState<HunterLead[]>([]);
+  const [hunterResultsSearchKey, setHunterResultsSearchKey] = useState("");
   const [hunterSearching, setHunterSearching] = useState(false);
   const [hunterSearched, setHunterSearched] = useState(false);
+  const [hunterExhausted, setHunterExhausted] = useState(false);
   const [hunterError, setHunterError] = useState("");
   const [hunterMessage, setHunterMessage] = useState("");
   const [hunterRecipientMessage, setHunterRecipientMessage] = useState("");
   const [hunterClearing, setHunterClearing] = useState(false);
+
+  useEffect(() => {
+    setRecipients(loadRecipients());
+    setRecipientsLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (recipientsLoaded) saveRecipients(recipients);
+  }, [recipientsLoaded, recipients]);
+
+  useEffect(() => {
+    if (celebrationCount === null) return;
+    const timer = window.setTimeout(() => setCelebrationCount(null), 2800);
+    return () => window.clearTimeout(timer);
+  }, [celebrationCount]);
 
   useEffect(() => {
     fetch("/api/status")
@@ -246,6 +278,8 @@ export default function Home() {
 
   function applyTemplate(templateId: MessageTemplateId | "") {
     setSelectedTemplateId(templateId);
+    if (templateId === "sde") setRoleId("sde1");
+    if (templateId === "data-engineer") setRoleId("data-engineer");
     const template = MESSAGE_TEMPLATES.find((item) => item.id === templateId);
     if (template) {
       setSubject(template.subjects[0]);
@@ -276,11 +310,30 @@ export default function Home() {
     );
   }
 
-  async function sendEmail(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function rephraseDraft() {
+    if (!body.trim() || aiRephrasing) return;
+    setAiRephrasing(true);
+    setAiError("");
+    try {
+      const response = await fetch("/api/ai/rephrase", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: body, role: roleId }),
+      });
+      const data: { text?: string; error?: string } = await response.json();
+      if (!response.ok || !data.text) throw new Error(data.error || "Could not rephrase this email.");
+      setBody(data.text);
+      setNotice({ type: "success", text: "Draft rephrased with Gemini. Review it before sending." });
+    } catch (error) {
+      setAiError(error instanceof Error ? error.message : "Could not rephrase this email.");
+    } finally {
+      setAiRephrasing(false);
+    }
+  }
 
-    const pending = parseRecipients(recipientInput);
-    const allRecipients = mergeRecipients(recipients, pending.valid);
+  async function sendEmail(allowPreviouslySent = false, recipientOverride?: string[], skippedCount = 0) {
+    const pending = recipientOverride ? { valid: [], invalid: [] } : parseRecipients(recipientInput);
+    const allRecipients = recipientOverride ?? mergeRecipients(recipients, pending.valid);
     if (pending.valid.length > 0) {
       setRecipients(allRecipients);
     }
@@ -300,12 +353,15 @@ export default function Home() {
 
     setRecipients(allRecipients);
     setRecipientInput("");
+    if (!recipientOverride) setRepeatSendPrompt(null);
     setSending(true);
     setNotice(null);
 
     try {
       const formData = new FormData();
       formData.append("recipients", JSON.stringify(allRecipients));
+      formData.append("role", roleId);
+      formData.append("allowPreviouslySent", String(allowPreviouslySent));
       formData.append("subject", subject);
       formData.append("body", body);
       for (const file of attachments) {
@@ -316,29 +372,88 @@ export default function Home() {
         method: "POST",
         body: formData,
       });
-      const data: { error?: string; sentCount?: number } = await response.json();
+      const data: { error?: string; sentCount?: number; alreadySent?: string[] } = await response.json();
+
+      if (response.status === 409 && Array.isArray(data.alreadySent) && data.alreadySent.length > 0) {
+        const previouslySent = new Set(data.alreadySent.map((address) => address.toLowerCase()));
+        setRepeatSendPrompt({
+          previouslySent: data.alreadySent,
+          newRecipients: allRecipients.filter((address) => !previouslySent.has(address.toLowerCase())),
+          resendRecipients: data.alreadySent,
+        });
+        return false;
+      }
 
       if (!response.ok) {
         if (typeof data.sentCount === "number" && data.sentCount > 0) {
           setRecipients(allRecipients.slice(Math.min(data.sentCount, allRecipients.length)));
         }
+
         setNotice({ type: "error", text: data.error || "Could not send email." });
+        return false;
       } else {
         setNotice({
           type: "success",
-          text: `Sent separately to ${allRecipients.length} recipient${allRecipients.length === 1 ? "" : "s"}${attachments.length > 0 ? ` with ${attachments.length} attachment${attachments.length === 1 ? "" : "s"}` : ""}.`,
+          text: `Sent separately to ${allRecipients.length} recipient${allRecipients.length === 1 ? "" : "s"}${skippedCount > 0 ? `; skipped ${skippedCount} previously contacted` : ""}${attachments.length > 0 ? ` with ${attachments.length} attachment${attachments.length === 1 ? "" : "s"}` : ""}.`,
         });
         setRecipients([]);
         setSubject("");
         setBody("");
         setSelectedTemplateId("");
         setAttachments([]);
+        setRepeatSendPrompt(null);
+        setCelebrationCount(allRecipients.length);
+        return true;
       }
     } catch {
       setNotice({ type: "error", text: "Could not reach the server. Please try again." });
+      return false;
     } finally {
       setSending(false);
     }
+  }
+
+  async function chooseRepeatSendAction(action: "skip" | "send-anyway") {
+    if (!repeatSendPrompt || sending) return;
+    if (action === "skip" && repeatSendPrompt.newRecipients.length === 0) {
+      setRecipients([]);
+      setRepeatSendPrompt(null);
+      setNotice({
+        type: "success",
+        text: `Skipped ${repeatSendPrompt.previouslySent.length} previously contacted recipient${repeatSendPrompt.previouslySent.length === 1 ? "" : "s"}. Nothing new was sent.`,
+      });
+      return;
+    }
+
+    const recipientsToSend = action === "send-anyway"
+      ? mergeRecipients(repeatSendPrompt.newRecipients, repeatSendPrompt.resendRecipients)
+      : repeatSendPrompt.newRecipients;
+    const skippedCount = action === "send-anyway"
+      ? repeatSendPrompt.previouslySent.length - repeatSendPrompt.resendRecipients.length
+      : repeatSendPrompt.previouslySent.length;
+    await sendEmail(
+      action === "send-anyway",
+      recipientsToSend,
+      skippedCount,
+    );
+  }
+
+  function toggleRepeatRecipient(email: string) {
+    setRepeatSendPrompt((current) => {
+      if (!current) return current;
+      const selected = current.resendRecipients.some((address) => address.toLowerCase() === email.toLowerCase());
+      return {
+        ...current,
+        resendRecipients: selected
+          ? current.resendRecipients.filter((address) => address.toLowerCase() !== email.toLowerCase())
+          : [...current.resendRecipients, email],
+      };
+    });
+  }
+
+  function handleSendEmail(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void sendEmail();
   }
 
   async function disconnect() {
@@ -349,21 +464,38 @@ export default function Home() {
     setAttachments([]);
     setNotice(null);
     setHunterResults([]);
+    setHunterResultsSearchKey("");
     setHunterOrganization("");
     setHunterSearched(false);
+    setHunterExhausted(false);
     setHunterMessage("");
     setHunterRecipientMessage("");
     setHunterError("");
   }
 
-  async function loadHunterSearch() {
+  function getHunterSearchKey() {
+    return JSON.stringify([
+      hunterDomain.trim().toLowerCase(),
+      hunterJobTitle.trim().replace(/\s+/g, " ").toLowerCase(),
+      hunterVerificationStatus,
+      hunterKeyId,
+      hunterExcludePreviouslyShown,
+    ]);
+  }
+
+  async function loadHunterSearch(appendResults = false) {
+    const searchKey = getHunterSearchKey();
+    const shouldAppend = appendResults && hunterSearched && hunterResultsSearchKey === searchKey;
     setHunterSearching(true);
     setHunterError("");
     setHunterMessage("");
     setHunterRecipientMessage("");
-    setHunterSearched(false);
-    setHunterOrganization("");
-    setHunterResults([]);
+    if (!shouldAppend) {
+      setHunterSearched(false);
+      setHunterExhausted(false);
+      setHunterOrganization("");
+      setHunterResults([]);
+    }
 
     try {
       const response = await fetch("/api/hunter/search", {
@@ -384,13 +516,30 @@ export default function Home() {
       }
 
       setHunterOrganization(data.organization || data.domain || hunterDomain);
-      setHunterResults(data.results || []);
+      const pageResults = data.results || [];
+      if (shouldAppend) {
+        setHunterResults((current) => {
+          const knownEmails = new Set(current.map((lead) => lead.email.toLowerCase()));
+          const merged = [...current];
+          for (const lead of pageResults) {
+            const emailKey = lead.email.toLowerCase();
+            if (knownEmails.has(emailKey)) continue;
+            knownEmails.add(emailKey);
+            merged.push(lead);
+          }
+          return merged;
+        });
+      } else {
+        setHunterResults(pageResults);
+      }
+      setHunterResultsSearchKey(searchKey);
+      setHunterExhausted(Boolean(data.exhausted));
       setHunterSearched(true);
-      const resultCount = data.results?.length || 0;
+      const resultCount = pageResults.length;
       const pagesScanned = data.pagesScanned || 0;
       const skippedExisting = data.skippedExisting || 0;
       const summary = resultCount > 0
-        ? `Found ${resultCount} ${hunterExcludePreviouslyShown ? "new email" : "email"}${resultCount === 1 ? "" : "s"}.`
+        ? `${shouldAppend ? "Loaded" : "Found"} ${resultCount} ${hunterExcludePreviouslyShown ? "new email" : "email"}${resultCount === 1 ? "" : "s"}.`
         : data.exhausted
           ? hunterExcludePreviouslyShown
             ? "No new emails remain for this search."
@@ -398,7 +547,7 @@ export default function Home() {
           : "No new emails were found.";
       const details = hunterExcludePreviouslyShown
         ? `Scanned ${pagesScanned} Hunter page${pagesScanned === 1 ? "" : "s"} and skipped ${skippedExisting} previously shown email${skippedExisting === 1 ? "" : "s"}.`
-        : `Scanned ${pagesScanned} Hunter page${pagesScanned === 1 ? "" : "s"}; previously shown emails were allowed.`;
+        : `Scanned ${pagesScanned} search page${pagesScanned === 1 ? "" : "s"}; previously shown emails were allowed.`;
       setHunterMessage([summary, details, data.warning].filter(Boolean).join(" "));
     } catch (error) {
       setHunterError(error instanceof Error ? error.message : "Could not complete the Hunter search.");
@@ -409,12 +558,25 @@ export default function Home() {
 
   async function searchHunter(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    await loadHunterSearch();
+    const appendResults = hunterSearched && hunterResultsSearchKey === getHunterSearchKey();
+    if (appendResults && hunterExhausted) {
+      setHunterMessage("No more results remain for this search.");
+      return;
+    }
+    if (appendResults && !window.confirm("Fetch up to 20 more results for this search? This may scan multiple pages and use Hunter credits.")) {
+      return;
+    }
+    await loadHunterSearch(appendResults);
   }
 
   function refreshHunterSearch() {
-    if (window.confirm("Search Hunter for more results? This may scan multiple pages and use additional credits.")) {
-      void loadHunterSearch();
+    const appendResults = hunterSearched && hunterResultsSearchKey === getHunterSearchKey();
+    if (appendResults && hunterExhausted) return;
+    const confirmation = appendResults
+      ? "Fetch up to 20 more results for this search? This may scan multiple pages and use Hunter credits."
+      : "Search Hunter with the current filters? This may scan multiple pages and use credits.";
+    if (window.confirm(confirmation)) {
+      void loadHunterSearch(appendResults);
     }
   }
 
@@ -431,7 +593,11 @@ export default function Home() {
       if (!response.ok) throw new Error(data.error || "Could not clear saved searches.");
 
       setHunterResults([]);
+      setHunterResultsSearchKey("");
       setHunterSearched(false);
+      setHunterExhausted(false);
+      setHunterResultsSearchKey("");
+      setHunterExhausted(false);
       setHunterOrganization("");
       setHunterMessage("Search positions and previously shown emails cleared for your Google account.");
     } catch (error) {
@@ -498,6 +664,7 @@ export default function Home() {
   const selectedTemplate = MESSAGE_TEMPLATES.find((template) => template.id === selectedTemplateId);
 
   return (
+    <>
     <main className="app-shell">
       <div className="background-glow background-glow-one" aria-hidden="true" />
       <div className="background-glow background-glow-two" aria-hidden="true" />
@@ -516,6 +683,7 @@ export default function Home() {
             </span>
           </a>
 
+          <WorkspaceNav />
           <div className="topbar-status">
             <span className={`status-dot ${status?.connected ? "is-connected" : ""}`} />
             <span>
@@ -586,7 +754,7 @@ export default function Home() {
               <div className="connect-panel">
                 <div className="connect-icon" aria-hidden="true">G</div>
                 <h3>Connect your Gmail</h3>
-                <p>Authorize Smart Mail to send messages from your account. You can disconnect at any time.</p>
+                <p>Authorize Smart Mail to send messages and check replies to outreach sent here. You can disconnect at any time.</p>
                 <a className="primary-button connect-button" href="/api/auth">
                   <span>Connect with Google</span>
                   <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4" /></svg>
@@ -605,11 +773,11 @@ export default function Home() {
                   <button className="text-button" type="button" onClick={disconnect}>Disconnect</button>
                 </div>
 
-                <form className="compose-form" onSubmit={sendEmail}>
+                <form className="compose-form" onSubmit={handleSendEmail}>
                   <div className="form-field">
                     <div className="field-heading">
                       <label htmlFor="recipients">To</label>
-                      <span className="field-caption">Sent separately; recipients cannot see each other</span>
+                      <span className="field-caption">{recipients.length} saved · Sent separately; recipients cannot see each other</span>
                     </div>
                     <div className="recipient-box">
                       <div className="recipient-chips" aria-label="Selected recipients">
@@ -702,9 +870,9 @@ export default function Home() {
                     />
                   </label>
 
-                  <label className="form-field" htmlFor="message">
+                  <div className="form-field">
                     <span className="field-heading">
-                      <span>Message</span>
+                      <label htmlFor="message">Message</label>
                       <span className="field-caption">Plain text</span>
                     </span>
                     <textarea
@@ -714,7 +882,19 @@ export default function Home() {
                       placeholder="Write something thoughtful..."
                       required
                     />
-                  </label>
+                    <div className="ai-draft-tools">
+                      <span>Your draft is sent to Google Gemini to generate a rephrased version.</span>
+                      <button
+                        className="ai-rephrase-button"
+                        type="button"
+                        onClick={() => void rephraseDraft()}
+                        disabled={aiRephrasing || sending || !body.trim()}
+                      >
+                        {aiRephrasing ? "Rephrasing with Gemini..." : "Rephrase with AI"}
+                      </button>
+                    </div>
+                    {aiError && <p className="ai-inline-error" role="alert">{aiError}</p>}
+                  </div>
 
                   <div className="form-field attachment-field">
                     <div className="field-heading">
@@ -774,7 +954,7 @@ export default function Home() {
                   <div className="form-footer">
                     <span className="recipient-summary">
                       {recipients.length > 0
-                        ? `${recipients.length} recipient${recipients.length === 1 ? "" : "s"} added`
+                        ? `${recipients.length} recipient${recipients.length === 1 ? "" : "s"} selected`
                         : "Your message will be sent securely"}
                     </span>
                     <button className="primary-button send-button" type="submit" disabled={sending}>
@@ -814,13 +994,93 @@ export default function Home() {
           </aside>
         </section>
 
+        {repeatSendPrompt && (
+          <div className="repeat-send-backdrop">
+            <section
+              className="repeat-send-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="repeat-send-title"
+              aria-describedby="repeat-send-description"
+            >
+              <div className="repeat-send-heading">
+                <div>
+                  <p className="eyebrow">SEND HISTORY</p>
+                  <h2 id="repeat-send-title">These people were contacted before</h2>
+                </div>
+                <button
+                  className="repeat-send-close"
+                  type="button"
+                  aria-label="Close resend options"
+                  onClick={() => setRepeatSendPrompt(null)}
+                  disabled={sending}
+                >
+                  x
+                </button>
+              </div>
+              <p className="repeat-send-description" id="repeat-send-description">
+                Previously contacted addresses are skipped unless you choose to send again. Remove any address you do not want to resend to.
+              </p>
+              <div className="repeat-send-list" aria-label="Previously contacted recipients">
+                {repeatSendPrompt.previouslySent.map((email) => {
+                  const willResend = repeatSendPrompt.resendRecipients.some(
+                    (address) => address.toLowerCase() === email.toLowerCase(),
+                  );
+                  return (
+                    <div className={`repeat-send-recipient ${willResend ? "" : "is-skipped"}`} key={email.toLowerCase()}>
+                      <span className="repeat-recipient-email">{email}</span>
+                      <span className="repeat-recipient-state">{willResend ? "Ready to resend" : "Will be skipped"}</span>
+                      <button
+                        className="repeat-recipient-toggle"
+                        type="button"
+                        onClick={() => toggleRepeatRecipient(email)}
+                        disabled={sending}
+                        aria-label={willResend ? `Skip resend to ${email}` : `Include ${email} in resend`}
+                      >
+                        {willResend ? "Remove" : "Include"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="repeat-send-new-count">
+                {repeatSendPrompt.newRecipients.length > 0
+                  ? `${repeatSendPrompt.newRecipients.length} new recipient${repeatSendPrompt.newRecipients.length === 1 ? "" : "s"} will be sent in either option.`
+                  : "There are no new recipients in this batch."}
+              </p>
+              <div className="repeat-send-actions">
+                <button
+                  className="repeat-send-skip"
+                  type="button"
+                  onClick={() => void chooseRepeatSendAction("skip")}
+                  disabled={sending}
+                >
+                  {sending
+                    ? "Sending..."
+                    : repeatSendPrompt.newRecipients.length > 0
+                      ? `Skip previous and send ${repeatSendPrompt.newRecipients.length} new`
+                      : "Skip previous emails"}
+                </button>
+                <button
+                  className="primary-button"
+                  type="button"
+                  onClick={() => void chooseRepeatSendAction("send-anyway")}
+                  disabled={sending || repeatSendPrompt.resendRecipients.length === 0}
+                >
+                  {sending ? "Sending..." : `Send anyway (${repeatSendPrompt.resendRecipients.length})`}
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
         <section className="hunter-card" aria-labelledby="hunter-title">
           <div className="hunter-heading">
             <div>
-              <p className="eyebrow">HUNTER.IO DOMAIN SEARCH</p>
+              <p className="eyebrow">EMAIL SEARCH · HUNTER.IO</p>
               <h2 id="hunter-title">Find professional emails</h2>
               <p className="hunter-description">
-                Search a company domain and role, optionally skip emails already shown for your Google account, and add contacts to the composer.
+                Search a company domain and job title, skip previously shown emails, and add contacts to the composer.
               </p>
             </div>
             <div className="hunter-header-actions">
@@ -889,8 +1149,24 @@ export default function Home() {
                 ))}
               </select>
             </label>
-            <button className="primary-button hunter-search-button" type="submit" disabled={hunterSearching || hunterClearing || !status?.connected || !hunterKeyId}>
-              {hunterSearching ? "Searching..." : "Search Hunter"}
+            <button
+              className="primary-button hunter-search-button"
+              type="submit"
+              disabled={
+                hunterSearching
+                || hunterClearing
+                || !status?.connected
+                || !hunterKeyId
+                || (hunterSearched && hunterResultsSearchKey === getHunterSearchKey() && hunterExhausted)
+              }
+            >
+              {hunterSearching
+                ? "Searching..."
+                : hunterSearched && hunterResultsSearchKey === getHunterSearchKey()
+                  ? hunterExhausted
+                    ? "No more results"
+                    : "Find next 20 results"
+                  : "Search Hunter"}
             </button>
           </form>
 
@@ -907,8 +1183,8 @@ export default function Home() {
           <p className="hunter-usage-note">
             {status?.connected
               ? hunterExcludePreviouslyShown
-                ? "Up to 10 new results per search. Hunter pages through results until 10 unseen emails are found or the list is exhausted; this may use credits."
-                : "Up to 10 results per search. Previously shown emails may appear again. Hunter may scan multiple pages and use credits."
+                ? "Up to 20 new results per batch, fetched in 10-result pages. Finding more appends the next results; your Hunter plan and credits determine what is available."
+                : "Up to 20 results per batch, fetched in 10-result pages. Finding more appends the next results and may use Hunter credits."
               : "Connect Gmail above before searching. Previously shown emails are tracked per Google account."}
           </p>
 
@@ -916,17 +1192,22 @@ export default function Home() {
           {hunterMessage && <p className="hunter-cache-message" role="status">{hunterMessage}</p>}
 
           {hunterSearched && hunterResults.length === 0 && (
-            <p className="hunter-empty-state">
-              {hunterExcludePreviouslyShown
+            <div className="hunter-empty-state">
+              <span>{hunterExcludePreviouslyShown
                 ? "No new email addresses were found. Previously shown emails are filtered out."
-                : "No matching email addresses were found for this search."}
-            </p>
+                : "No matching email addresses were found for this search."}</span>
+              {!hunterExhausted && (
+                <button className="refresh-search-button" type="button" onClick={refreshHunterSearch} disabled={hunterSearching}>
+                  {hunterSearching ? "Searching..." : "Find next batch (up to 20)"}
+                </button>
+              )}
+            </div>
           )}
 
           {hunterResults.length > 0 && (
             <div className="hunter-results">
               <div className="hunter-results-heading">
-                <strong>{hunterResults.length} result{hunterResults.length === 1 ? "" : "s"}</strong>
+                <strong>{hunterResults.length} result{hunterResults.length === 1 ? "" : "s"} loaded</strong>
                 <span>{hunterOrganization || hunterDomain}</span>
               </div>
               <div className="hunter-result-actions">
@@ -942,11 +1223,13 @@ export default function Home() {
                   className="refresh-search-button"
                   type="button"
                   onClick={refreshHunterSearch}
-                  disabled={hunterSearching}
+                  disabled={hunterSearching || (hunterResultsSearchKey === getHunterSearchKey() && hunterExhausted)}
                 >
                   {hunterSearching
                     ? "Searching..."
-                    : hunterExcludePreviouslyShown ? "Find more new results" : "Find more results"}
+                    : hunterResultsSearchKey === getHunterSearchKey()
+                      ? hunterExcludePreviouslyShown ? "Find next 20 new" : "Find next 20"
+                      : "Search current filters"}
                 </button>
               </div>
               {hunterRecipientMessage && <p className="hunter-recipient-message" role="status">{hunterRecipientMessage}</p>}
@@ -998,5 +1281,30 @@ export default function Home() {
         </footer>
       </div>
     </main>
+      {celebrationCount !== null && (
+        <div className="send-celebration" role="status" aria-live="polite">
+          <div className="celebration-confetti" aria-hidden="true">
+            {Array.from({ length: 56 }, (_, index) => (
+              <span
+                className="celebration-piece"
+                key={index}
+                style={{
+                  left: `${(index * 41) % 100}%`,
+                  backgroundColor: CONFETTI_COLORS[index % CONFETTI_COLORS.length],
+                  animationDelay: `${(index % 9) * 45}ms`,
+                  animationDuration: `${1.8 + (index % 6) * 0.12}s`,
+                }}
+              />
+            ))}
+          </div>
+          <div className="celebration-card">
+            <span className="celebration-check" aria-hidden="true">OK</span>
+            <p className="eyebrow">MESSAGE DELIVERED</p>
+            <h2>Batch sent!</h2>
+            <p>{celebrationCount} email{celebrationCount === 1 ? "" : "s"} sent successfully.</p>
+          </div>
+        </div>
+      )}
+    </>
   );
 }

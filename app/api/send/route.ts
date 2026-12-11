@@ -3,6 +3,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { gmail_v1 } from "googleapis/build/src/apis/gmail";
 import { getAttachmentMimeType, MAX_ATTACHMENT_BYTES } from "@/lib/attachments";
 import { createOAuthClient } from "@/lib/google";
+import {
+  getOutreachContactsUrl,
+  getOutreachContactsTableUrl,
+  getOutreachHistoryUrl,
+  getOutreachTableUrl,
+  getSupabaseConfig,
+  getSupabaseHeaders,
+} from "@/lib/supabase-rest";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,7 +36,16 @@ export async function POST(request: NextRequest) {
 
   let session: { refresh_token?: string; access_token?: string; expiry_date?: number; email?: string };
   try {
-    session = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+    const parsed: unknown = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+    if (!isRecord(parsed)) {
+      return NextResponse.json({ error: "Your Gmail session is invalid. Please reconnect." }, { status: 401 });
+    }
+    session = {
+      refresh_token: typeof parsed.refresh_token === "string" ? parsed.refresh_token : undefined,
+      access_token: typeof parsed.access_token === "string" ? parsed.access_token : undefined,
+      expiry_date: typeof parsed.expiry_date === "number" ? parsed.expiry_date : undefined,
+      email: typeof parsed.email === "string" ? parsed.email : undefined,
+    };
   } catch {
     return NextResponse.json({ error: "Your Gmail session is invalid. Please reconnect." }, { status: 401 });
   }
@@ -42,6 +59,8 @@ export async function POST(request: NextRequest) {
       const formRecipients = typeof recipientField === "string" ? JSON.parse(recipientField) : undefined;
       payload = {
         recipients: formRecipients,
+        role: formData.get("role"),
+        allowPreviouslySent: formData.get("allowPreviouslySent") === "true",
         subject: formData.get("subject"),
         body: formData.get("body"),
       };
@@ -76,6 +95,71 @@ export async function POST(request: NextRequest) {
   }
   if (recipients.length === 0) {
     return NextResponse.json({ error: "Add one or more valid recipient email addresses." }, { status: 400 });
+  }
+
+  const role = payload.role;
+  if (role !== "sde1" && role !== "data-engineer") {
+    return NextResponse.json({ error: "Choose SDE-1 or Data Engineer before sending." }, { status: 400 });
+  }
+  if (payload.allowPreviouslySent !== undefined && typeof payload.allowPreviouslySent !== "boolean") {
+    return NextResponse.json({ error: "Invalid previously contacted recipient option." }, { status: 400 });
+  }
+  const allowPreviouslySent = payload.allowPreviouslySent === true;
+  const email = typeof session.email === "string" ? session.email.trim().toLowerCase() : "";
+  if (!email) {
+    return NextResponse.json({ error: "Your Gmail session is missing an account. Please reconnect." }, { status: 401 });
+  }
+  const supabase = getSupabaseConfig();
+  if (!supabase) {
+    return NextResponse.json(
+      { error: "Send history is not configured. Add SUPABASE_URL and SUPABASE_SECRET_KEY to the server environment." },
+      { status: 503 },
+    );
+  }
+
+  const historyUrl = getOutreachContactsUrl(supabase, email);
+  historyUrl.searchParams.set("select", "recipient_email");
+  const recipientKeys = Array.from(new Set(recipients.map((recipient) => recipient.toLowerCase())));
+  historyUrl.searchParams.set(
+    "recipient_email",
+    `in.(${recipientKeys.map((recipient) => `"${recipient.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`).join(",")})`,
+  );
+  let historyResponse: Response;
+  try {
+    historyResponse = await fetch(historyUrl, {
+      headers: getSupabaseHeaders(supabase),
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    return NextResponse.json({ error: "Could not check previous sends. Please try again." }, { status: 502 });
+  }
+  if (!historyResponse.ok) {
+    console.error("[outreach-history] lookup_failed", { status: historyResponse.status });
+    if (historyResponse.status === 404) {
+      return NextResponse.json(
+        { error: "Supabase is missing the outreach tables. Run supabase/outreach_features.sql in the Supabase SQL Editor, then try again." },
+        { status: 503 },
+      );
+    }
+    return NextResponse.json({ error: "Could not read send history. Verify the outreach SQL setup." }, { status: 502 });
+  }
+  let historyRows: unknown;
+  try {
+    historyRows = await historyResponse.json();
+  } catch {
+    return NextResponse.json({ error: "The send-history database returned unreadable data." }, { status: 502 });
+  }
+  if (!Array.isArray(historyRows)) {
+    return NextResponse.json({ error: "The send-history database returned an unexpected response." }, { status: 502 });
+  }
+  const alreadySent = Array.from(new Set(
+    historyRows.flatMap((row) =>
+      isRecord(row) && typeof row.recipient_email === "string" ? [row.recipient_email.toLowerCase()] : [],
+    ),
+  ));
+  if (alreadySent.length > 0 && !allowPreviouslySent) {
+    return NextResponse.json({ alreadySent }, { status: 409 });
   }
 
   const subject = payload.subject;
@@ -158,11 +242,58 @@ export async function POST(request: NextRequest) {
         .replace(/\//g, "_")
         .replace(/=+$/, "");
 
-      await gmail.users.messages.send({
+      const sent = await gmail.users.messages.send({
         userId: "me",
         requestBody: { raw: rawMessage },
       });
       sentCount += 1;
+      if (!sent.data.id || !sent.data.threadId) {
+        throw new Error("Gmail sent the message but did not return identifiers required to save its send history.");
+      }
+
+      const saveResponse = await fetch(getOutreachTableUrl(supabase), {
+        method: "POST",
+        headers: getSupabaseHeaders(supabase, {
+          "Content-Type": "application/json",
+          Prefer: "return=minimal",
+        }),
+        body: JSON.stringify({
+          user_email: email,
+          gmail_message_id: sent.data.id,
+          gmail_thread_id: sent.data.threadId,
+          recipient_email: recipient.toLowerCase(),
+          role,
+          subject: subject.trim(),
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!saveResponse.ok) {
+        console.error("[outreach-history] save_failed", { status: saveResponse.status, sentCount });
+        throw new Error("Gmail sent a message, but its send history could not be saved.");
+      }
+
+      const contactHistoryUrl = getOutreachContactsTableUrl(supabase);
+      contactHistoryUrl.searchParams.set("on_conflict", "user_email,recipient_email");
+      const contactSaveResponse = await fetch(contactHistoryUrl, {
+        method: "POST",
+        headers: getSupabaseHeaders(supabase, {
+          "Content-Type": "application/json",
+          Prefer: "resolution=merge-duplicates,return=minimal",
+        }),
+        body: JSON.stringify({
+          user_email: email,
+          recipient_email: recipient.toLowerCase(),
+          role,
+          last_sent_at: new Date().toISOString(),
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!contactSaveResponse.ok) {
+        console.error("[outreach-history] contact_save_failed", { status: contactSaveResponse.status, sentCount });
+        throw new Error("Gmail sent a message, but the repeat-send protection could not be updated.");
+      }
     }
 
     return NextResponse.json({ sentCount });
