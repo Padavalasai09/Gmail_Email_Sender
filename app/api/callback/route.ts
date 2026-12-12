@@ -72,7 +72,7 @@ export async function GET(request: NextRequest) {
   response.cookies.set("gmail_session", session, {
     httpOnly: true,
     secure,
-    sameSite: "lax",
+    sameSite: secure ? "none" : "lax",
     path: "/",
     maxAge: 60 * 60 * 24 * 30,
   });

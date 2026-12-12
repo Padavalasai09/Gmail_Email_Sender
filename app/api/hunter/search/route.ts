@@ -127,10 +127,26 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Enter a valid company domain, such as example.com." }, { status: 400 });
   }
 
-  const jobTitle = typeof payload.jobTitle === "string" ? payload.jobTitle.trim().replace(/\s+/g, " ") : "";
-  if (jobTitle.length > 100) {
-    return NextResponse.json({ error: "The job title filter must be 100 characters or fewer." }, { status: 400 });
+  if (payload.jobTitles !== undefined && !Array.isArray(payload.jobTitles)) {
+    return NextResponse.json({ error: "Choose valid job-title filters." }, { status: 400 });
   }
+  const rawJobTitles = Array.isArray(payload.jobTitles)
+    ? payload.jobTitles
+    : typeof payload.jobTitle === "string" ? [payload.jobTitle] : [];
+  if (rawJobTitles.some((value) => typeof value !== "string")) {
+    return NextResponse.json({ error: "Choose valid job-title filters." }, { status: 400 });
+  }
+  const jobTitles = Array.from(new Map(
+    rawJobTitles
+      .filter((value): value is string => typeof value === "string")
+      .map((value) => value.trim().replace(/\s+/g, " "))
+      .filter(Boolean)
+      .map((value) => [value.toLowerCase(), value]),
+  ).values());
+  if (jobTitles.length > 12 || jobTitles.some((title) => title.length > 100)) {
+    return NextResponse.json({ error: "Use up to 12 job-title filters, each 100 characters or fewer." }, { status: 400 });
+  }
+  const jobTitle = jobTitles.join(", ");
 
   if (payload.verificationStatus !== undefined && typeof payload.verificationStatus !== "string") {
     return NextResponse.json({ error: "Choose a valid verification status." }, { status: 400 });

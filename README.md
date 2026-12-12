@@ -31,3 +31,22 @@ Gmail Insights checks only threads linked to messages sent through this app. It 
 ## Gemini AI drafting
 
 The Outreach page can rephrase a draft, and Gmail Insights can suggest a reply based on the recent conversation. Both features send the draft or conversation text to Google's Gemini API. Set `GEMINI_API_KEY` in the server-side `.env.local` file; never expose it with a `NEXT_PUBLIC_` variable or commit it to source control. The default model is `gemini-3.5-flash-lite`; optionally set `GEMINI_MODEL` on the server to use another available model. Restart the Next.js server after changing environment variables. Suggestions remain editable and are never sent automatically.
+
+## Chrome job-outreach extension
+
+Run or rerun `supabase/outreach_extension_features.sql` to add captured-job and private resume storage tables.
+For existing deployments, also run `supabase/ai_ml_outreach_role.sql` after the feature SQL files to allow AI/ML role records in send history and resumes.
+
+1. Open `chrome://extensions`, enable Developer mode, and choose **Load unpacked**.
+2. Select the `chrome-extension/` directory.
+3. In the extension popup, set the Smart Mail app URL to `http://localhost:3000` for local use or the deployed HTTPS app URL.
+4. For the existing Gmail session to be reused, keep the app open and connected to Gmail. The extension sends credentials to the app API.
+5. Set `CHROME_EXTENSION_ID` in the server environment to the extension ID shown on `chrome://extensions` for a stricter origin allowlist. Restart Next.js after changing it.
+
+Choose **Capture and search** in the extension popup while viewing a listing, or enter a public job-posting URL to read that page directly. The popup warns that provider searches may use credits; clicking it captures the job title, company, location, description, URL, and posting ID, then starts the search automatically and opens the results with the draft and send action. Employer-hosted links can supply the company domain; portal and career-platform hosts are not mistaken for employer domains. Otherwise, Smart Mail uses employer metadata or Hunter Discover's exact company-name match. The optional company-domain field is a manual fallback. The extension does not scrape private account information.
+
+The review page asks for confirmation before provider searches because provider calls may use credits. It searches recruiting and role-manager titles first for every role. If no new, uncontacted managers or talent-team leads are found, it falls back to relevant individual contributors for Data Engineering, AI/ML, or SDE roles. Results are deduplicated and previously shown/contacted addresses are excluded. The inferred role selects the existing full email template and role-specific resume; the captured job URL and ID are added to the draft. Gemini may lightly personalize the template without changing its factual claims. The manual Data Engineer and SDE templates provide job-detail fields that fill the matching placeholders; sending is blocked if any placeholders remain.
+
+## Resume library
+
+Open **Resumes** in the workspace. Upload one PDF, DOC, or DOCX resume for SDE-1, Data Engineer, and AI/ML Engineer; replacements update that role's saved resume. The manual Outreach composer shows the resume for its selected role and attaches it by default; you can turn it off or add other files. Files are stored in the private `outreach-resumes` Supabase bucket and are never exposed as public URLs.

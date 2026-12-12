@@ -20,6 +20,20 @@ body {
 button, input, textarea { font: inherit; }
 button { cursor: pointer; }
 
+.resume-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 18px;
+  padding: 14px;
+  border: 1px solid #dfe6f2;
+  border-radius: 12px;
+  background: #f8fafc;
+}
+
+.resume-summary strong { overflow-wrap: anywhere; }
+.resume-summary span { color: #68758a; font-size: 13px; }
+
 .app-shell {
   position: relative;
   min-height: 100vh;
@@ -497,6 +511,11 @@ button { cursor: pointer; }
 
 .attachment-list { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
 .attachment-item { display: flex; min-width: 0; align-items: center; gap: 10px; padding: 9px 10px; border: 1px solid #e8edf4; border-radius: 10px; background: #fff; }
+.saved-resume-attachment { display: flex; min-width: 0; align-items: center; gap: 10px; padding: 9px 10px; border: 1px solid #dce8f8; border-radius: 10px; background: #f7faff; }
+.resume-attach-toggle { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; color: #52627a; font-size: 10px; font-weight: 700; }
+.resume-status { color: #7f8ba0; font-size: 10px; line-height: 1.5; }
+.resume-status a { color: #4c73c9; font-weight: 700; }
+.resume-error { color: #a55252; }
 .file-type-icon { display: grid; width: 34px; height: 34px; flex: 0 0 auto; place-items: center; border-radius: 9px; background: #f1f5fb; color: #6d82a1; font-size: 8px; font-weight: 800; letter-spacing: 0.04em; }
 .attachment-details { display: grid; min-width: 0; flex: 1; gap: 3px; }
 .attachment-details strong { overflow: hidden; color: #52627a; font-size: 10px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }

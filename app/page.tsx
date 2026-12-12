@@ -4,6 +4,7 @@ import { FormEvent, KeyboardEvent, useEffect, useState } from "react";
 import { ATTACHMENT_EXTENSIONS, getAttachmentMimeType, MAX_ATTACHMENT_BYTES } from "@/lib/attachments";
 import WorkspaceNav from "@/app/components/workspace-nav";
 import { loadRecipients, OutreachRole, saveRecipients } from "@/lib/outreach";
+import { MESSAGE_TEMPLATES, type MessageTemplateId } from "@/lib/outreach-templates";
 
 type Status = {
   connected: boolean;
@@ -69,6 +70,12 @@ type HunterApiKeyOption = {
   configured?: boolean;
 };
 
+type SavedResume = {
+  role: OutreachRole;
+  file_name: string;
+  file_size: number;
+};
+
 const HUNTER_API_KEY_OPTIONS: HunterApiKeyOption[] = [
   { id: "jawahar", label: "Jawahar Hunter key" },
   { id: "sai", label: "Sai Hunter key" },
@@ -81,98 +88,6 @@ const EMAIL_SEARCH_PROVIDER_LABELS: Record<EmailSearchProvider, string> = {
   getprospect: "GetProspect",
   prospeo: "Prospeo",
 };
-
-const MESSAGE_TEMPLATES = [
-  {
-    id: "data-engineer",
-    label: "Data Engineer - 1.5 years",
-    subjects: [
-      "Application for Data Engineer Opportunities",
-      "Referral Request: Data Engineer Opportunities",
-      "Data Engineer | 1.5 Years of Experience",
-    ],
-    body: `Hello,
-
-I hope you are doing well.
-
-I am reaching out to explore potential Data Engineer opportunities at your organization. I have nearly 1.5 years of experience in Data Engineering and am currently working at Infosys as a Digital Specialist Programmer.
-
-I have hands-on experience with Python, SQL, PySpark, Databricks, Azure Data Factory, and building ETL/ELT pipelines.
-
-I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. I have attached my updated resume for your reference.
-
-Thank you for your time and support. I really appreciate your consideration.
-
-Best regards,
-Padavala Sai
-Data Engineer
-Phone: 8519960659
-LinkedIn: https://www.linkedin.com/in/padavala-sai/`,
-  },
-  {
-    id: "sde",
-    label: "Software Development Engineer (SDE-1) - 1.5 years",
-    subjects: [
-      "Application for SDE-1 Opportunities",
-      "Referral Request: SDE-1 Opportunities",
-      "Software Development Engineer (SDE-1) | 1.5 Years of Experience",
-    ],
-    body: `Hello,
-
-I hope you are doing well.
-
-I am reaching out to explore potential Software Development Engineer (SDE-1) opportunities at your organization. I have nearly 1.5 years of experience and am currently working at Infosys as a Digital Specialist Programmer.
-
-I have hands-on experience with Python, JavaScript, TypeScript, Node.js, REST APIs, SQL, and database management. I also have a strong foundation in Data Structures and Algorithms, problem-solving, and software engineering concepts.
-
-I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. I have attached my updated resume for your reference.
-
-Thank you for your time and support. I really appreciate your consideration.
-
-Best regards,
-Padavala Sai
-Software Engineer
-Phone: 8519960659
-LinkedIn: https://www.linkedin.com/in/padavala-sai/`,
-  },
-  {
-    id: "ai-ml",
-    label: "AI/ML Engineer - 1.5+ years",
-    subjects: [
-      "Referral Request – AI/ML Engineer Opportunities | Immediate Joiner",
-      "Application for AI/ML Engineer Opportunities",
-      "AI/ML Engineer | 1.5+ Years of Experience",
-    ],
-    body: `Hi,
-
-I hope you are doing well.
-
-I am reaching out to explore potential AI/ML Engineer opportunities at your organization.
-
-I have 1.5+ years of experience in Machine Learning and Computer Vision and am currently working as a Machine Learning Engineer at Track3D.
-
-My technical expertise includes Python, PyTorch, Machine Learning, Deep Learning, Computer Vision, NLP, Transformers, Generative AI, Large Language Models (LLMs), RAG, Embedding Models, Vector Databases, LoRA Fine-tuning, FastAPI, and Docker.
-
-I have hands-on experience in developing, fine-tuning, evaluating, and deploying AI/ML models and building end-to-end solutions for real-world applications.
-
-I am actively seeking new opportunities and am available to join immediately.
-
-I would be grateful if you could consider my profile for any relevant AI Engineer, Machine Learning Engineer, Generative AI Engineer, or Computer Vision Engineer openings at your organization.
-
-I have attached my resume for your reference.
-
-Thank you for your time and consideration. I look forward to hearing from you.
-
-Best regards,
-Jawahar Naidu Korada
-AI/ML Engineer
-+91-7989842980
-jawaharnaidukorada2004@gmail.com
-LinkedIn: https://www.linkedin.com/in/jawaharnaidu8/`,
-  },
-] as const;
-
-type MessageTemplateId = (typeof MESSAGE_TEMPLATES)[number]["id"];
 
 function parseRecipients(value: string): ParsedRecipients {
   const addresses = value.split(/[,\s;]+/).filter(Boolean);
@@ -222,7 +137,17 @@ export default function Home() {
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [selectedTemplateId, setSelectedTemplateId] = useState<MessageTemplateId | "">("");
+  const [jobTemplateFields, setJobTemplateFields] = useState({
+    company_name: "",
+    job_title: "",
+    job_id: "",
+    job_url: "",
+  });
   const [attachments, setAttachments] = useState<File[]>([]);
+  const [savedResumes, setSavedResumes] = useState<Partial<Record<OutreachRole, SavedResume>>>({});
+  const [resumesLoaded, setResumesLoaded] = useState(false);
+  const [resumeError, setResumeError] = useState("");
+  const [attachSavedResume, setAttachSavedResume] = useState(true);
   const [sending, setSending] = useState(false);
   const [aiRephrasing, setAiRephrasing] = useState(false);
   const [aiError, setAiError] = useState("");
@@ -296,6 +221,32 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    if (!status?.connected) {
+      setSavedResumes({});
+      setResumesLoaded(false);
+      setResumeError("");
+      return;
+    }
+    setSavedResumes({});
+    setResumesLoaded(false);
+    setResumeError("");
+    fetch("/api/resumes", { cache: "no-store" })
+      .then(async (response) => {
+        const data: { resumes?: SavedResume[]; error?: string } = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not load saved resumes.");
+        const byRole: Partial<Record<OutreachRole, SavedResume>> = {};
+        for (const resume of data.resumes || []) {
+          if (resume.role === "sde1" || resume.role === "data-engineer" || resume.role === "ai-ml") byRole[resume.role] = resume;
+        }
+        setSavedResumes(byRole);
+      })
+      .catch((error: unknown) => {
+        setResumeError(error instanceof Error ? error.message : "Could not load saved resumes.");
+      })
+      .finally(() => setResumesLoaded(true));
+  }, [status?.connected]);
+
+  useEffect(() => {
     fetch("/api/hunter/search")
       .then(async (response) => {
         const data: { keys?: HunterApiKeyOption[]; defaultKeyId?: string; error?: string } = await response.json();
@@ -353,13 +304,43 @@ export default function Home() {
 
   function applyTemplate(templateId: MessageTemplateId | "") {
     setSelectedTemplateId(templateId);
-    if (templateId === "sde") setRoleId("sde1");
-    if (templateId === "data-engineer") setRoleId("data-engineer");
+    setJobTemplateFields({ company_name: "", job_title: "", job_id: "", job_url: "" });
     const template = MESSAGE_TEMPLATES.find((item) => item.id === templateId);
     if (template) {
+      setRoleId(template.role);
       setSubject(template.subjects[0]);
       setBody(template.body);
     }
+  }
+
+  function fillJobTemplateFields() {
+    const values: Record<string, string> = {
+      company_name: jobTemplateFields.company_name.trim(),
+      job_title: jobTemplateFields.job_title.trim(),
+      job_id: jobTemplateFields.job_id.trim(),
+      job_url: jobTemplateFields.job_url.trim(),
+    };
+    const missingFields = Object.entries(values)
+      .filter(([, value]) => !value)
+      .map(([key]) => key.replace("_", " "));
+    if (missingFields.length > 0) {
+      setNotice({ type: "error", text: `Enter ${missingFields.join(", ")} before filling the template.` });
+      return;
+    }
+
+    try {
+      const url = new URL(values.job_url);
+      if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("invalid protocol");
+    } catch {
+      setNotice({ type: "error", text: "Enter a valid HTTP or HTTPS job URL." });
+      return;
+    }
+
+    setBody((current) => current.replace(
+      /\{\{(job_title|company_name|job_id|job_url)\}\}/g,
+      (_match, field: string) => values[field] ?? "",
+    ));
+    setNotice(null);
   }
 
   function addAttachments(files: FileList | null, input: HTMLInputElement) {
@@ -370,10 +351,11 @@ export default function Home() {
     const supported = selected.filter((file) => getAttachmentMimeType(file.name) !== null);
     const unsupported = selected.length - supported.length;
     const nextAttachments = [...attachments, ...supported];
-    const totalBytes = nextAttachments.reduce((total, file) => total + file.size, 0);
+    const savedResumeBytes = attachSavedResume ? (savedResumes[roleId]?.file_size ?? 0) : 0;
+    const totalBytes = nextAttachments.reduce((total, file) => total + file.size, savedResumeBytes);
 
     if (totalBytes > MAX_ATTACHMENT_BYTES) {
-      setNotice({ type: "error", text: "Attachments must total 4 MB or less." });
+      setNotice({ type: "error", text: "Attachments, including the saved resume, must total 4 MB or less." });
       return;
     }
 
@@ -425,6 +407,10 @@ export default function Home() {
       setNotice({ type: "error", text: "Add a subject and message before sending." });
       return;
     }
+    if (/\{\{(?:job_title|company_name|job_id|job_url)\}\}/.test(body)) {
+      setNotice({ type: "error", text: "Replace all job-template placeholders before sending." });
+      return;
+    }
 
     setRecipients(allRecipients);
     setRecipientInput("");
@@ -436,6 +422,7 @@ export default function Home() {
       const formData = new FormData();
       formData.append("recipients", JSON.stringify(allRecipients));
       formData.append("role", roleId);
+      if (attachSavedResume && activeResume) formData.append("resumeRole", roleId);
       formData.append("allowPreviouslySent", String(allowPreviouslySent));
       formData.append("subject", subject);
       formData.append("body", body);
@@ -467,14 +454,16 @@ export default function Home() {
         setNotice({ type: "error", text: data.error || "Could not send email." });
         return false;
       } else {
+        const totalAttachmentCount = attachments.length + (attachSavedResume && activeResume ? 1 : 0);
         setNotice({
           type: "success",
-          text: `Sent separately to ${allRecipients.length} recipient${allRecipients.length === 1 ? "" : "s"}${skippedCount > 0 ? `; skipped ${skippedCount} previously contacted` : ""}${attachments.length > 0 ? ` with ${attachments.length} attachment${attachments.length === 1 ? "" : "s"}` : ""}.`,
+          text: `Sent separately to ${allRecipients.length} recipient${allRecipients.length === 1 ? "" : "s"}${skippedCount > 0 ? `; skipped ${skippedCount} previously contacted` : ""}${totalAttachmentCount > 0 ? ` with ${totalAttachmentCount} attachment${totalAttachmentCount === 1 ? "" : "s"}` : ""}.`,
         });
         setRecipients([]);
         setSubject("");
         setBody("");
         setSelectedTemplateId("");
+        setJobTemplateFields({ company_name: "", job_title: "", job_id: "", job_url: "" });
         setAttachments([]);
         setRepeatSendPrompt(null);
         setCelebrationCount(allRecipients.length);
@@ -858,6 +847,9 @@ export default function Home() {
     ? hunterApiKeys.find((key) => key.id === hunterKeyId)?.configured !== false
     : providerConfigured[emailSearchProvider] === true;
   const selectedTemplate = MESSAGE_TEMPLATES.find((template) => template.id === selectedTemplateId);
+  const activeResume = savedResumes[roleId];
+  const attachedBytes = attachments.reduce((total, file) => total + file.size, 0)
+    + (attachSavedResume ? activeResume?.file_size ?? 0 : 0);
 
   return (
     <>
@@ -1066,6 +1058,54 @@ export default function Home() {
                     />
                   </label>
 
+                  {selectedTemplate && selectedTemplate.role !== "ai-ml"
+                    && /\{\{(?:job_title|company_name|job_id|job_url)\}\}/.test(body) && (
+                    <div className="form-field">
+                      <div className="field-heading">
+                        <span>Job details</span>
+                        <span className="field-caption">Fill the template placeholders</span>
+                      </div>
+                      <label className="form-field" htmlFor="job-template-company">
+                        <span className="field-heading"><span>Company name</span></span>
+                        <input
+                          id="job-template-company"
+                          value={jobTemplateFields.company_name}
+                          onChange={(event) => setJobTemplateFields((current) => ({ ...current, company_name: event.target.value }))}
+                        />
+                      </label>
+                      <label className="form-field" htmlFor="job-template-title">
+                        <span className="field-heading"><span>Job title</span></span>
+                        <input
+                          id="job-template-title"
+                          value={jobTemplateFields.job_title}
+                          onChange={(event) => setJobTemplateFields((current) => ({ ...current, job_title: event.target.value }))}
+                        />
+                      </label>
+                      <label className="form-field" htmlFor="job-template-id">
+                        <span className="field-heading"><span>Job ID</span></span>
+                        <input
+                          id="job-template-id"
+                          value={jobTemplateFields.job_id}
+                          onChange={(event) => setJobTemplateFields((current) => ({ ...current, job_id: event.target.value }))}
+                          placeholder="Enter Not provided if unavailable"
+                        />
+                      </label>
+                      <label className="form-field" htmlFor="job-template-url">
+                        <span className="field-heading"><span>Job URL</span></span>
+                        <input
+                          id="job-template-url"
+                          type="url"
+                          value={jobTemplateFields.job_url}
+                          onChange={(event) => setJobTemplateFields((current) => ({ ...current, job_url: event.target.value }))}
+                          placeholder="https://..."
+                        />
+                      </label>
+                      <button className="ai-rephrase-button" type="button" onClick={fillJobTemplateFields}>
+                        Fill template details
+                      </button>
+                    </div>
+                  )}
+
                   <div className="form-field">
                     <span className="field-heading">
                       <label htmlFor="message">Message</label>
@@ -1078,6 +1118,9 @@ export default function Home() {
                       placeholder="Write something thoughtful..."
                       required
                     />
+                    {/\{\{(?:job_title|company_name|job_id|job_url)\}\}/.test(body) && (
+                      <p className="field-caption">Fill in the job title, company, job ID, and job URL before sending.</p>
+                    )}
                     <div className="ai-draft-tools">
                       <span>Your draft is sent to Google Gemini to generate a rephrased version.</span>
                       <button
@@ -1095,8 +1138,45 @@ export default function Home() {
                   <div className="form-field attachment-field">
                     <div className="field-heading">
                       <label htmlFor="attachments">Attachments</label>
-                      <span className="field-caption">{formatFileSize(attachments.reduce((total, file) => total + file.size, 0))} / 4 MB</span>
+                      <span className="field-caption">{formatFileSize(attachedBytes)} / 4 MB</span>
                     </div>
+                    <div className="saved-resume-attachment">
+                      {activeResume ? (
+                        <>
+                          <span className="file-type-icon" aria-hidden="true">CV</span>
+                          <span className="attachment-details">
+                            <strong>{activeResume.file_name}</strong>
+                            <span>{roleId === "sde1" ? "SDE-1" : roleId === "ai-ml" ? "AI/ML Engineer" : "Data Engineer"} saved resume · {formatFileSize(activeResume.file_size)}</span>
+                          </span>
+                          <label className="resume-attach-toggle" htmlFor="attach-saved-resume">
+                            <input
+                              id="attach-saved-resume"
+                              type="checkbox"
+                              checked={attachSavedResume}
+                              onChange={(event) => {
+                                if (event.target.checked) {
+                                  const manualBytes = attachments.reduce((total, file) => total + file.size, 0);
+                                  if (manualBytes + activeResume.file_size > MAX_ATTACHMENT_BYTES) {
+                                    setNotice({ type: "error", text: "Attachments, including the saved resume, must total 4 MB or less." });
+                                    return;
+                                  }
+                                }
+                                setAttachSavedResume(event.target.checked);
+                                setNotice(null);
+                              }}
+                            />
+                            Attach
+                          </label>
+                        </>
+                      ) : (
+                        <span className="resume-status">
+                          {resumeError || (resumesLoaded
+                            ? <>No saved {roleId === "sde1" ? "SDE-1" : roleId === "ai-ml" ? "AI/ML Engineer" : "Data Engineer"} resume. <a href="/resumes">Upload one</a>.</>
+                            : "Loading your saved resume...")}
+                        </span>
+                      )}
+                    </div>
+                    {resumeError && activeResume && <p className="resume-status resume-error" role="alert">{resumeError}</p>}
                     <label className="attachment-picker" htmlFor="attachments">
                       <span className="attachment-icon" aria-hidden="true">
                         <svg viewBox="0 0 24 24">
@@ -1153,15 +1233,10 @@ export default function Home() {
                         ? `${recipients.length} recipient${recipients.length === 1 ? "" : "s"} selected`
                         : "Your message will be sent securely"}
                     </span>
-                    <button className="primary-button send-button" type="submit" disabled={sending}>
-                      {sending ? (
-                        <><span className="button-spinner" /> Sending...</>
-                      ) : (
-                        <>
-                          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m2 3 16 7-16 7 2.2-6.1L11 10l-6.8-.9L2 3Z" /></svg>
-                          Send message
-                        </>
-                      )}
+                    <button className="primary-button send-button" type="submit" disabled={sending} aria-busy={sending}>
+                      {sending && <span className="button-spinner" aria-hidden="true" />}
+                      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m2 3 16 7-16 7 2.2-6.1L11 10l-6.8-.9L2 3Z" /></svg>
+                      Send message
                     </button>
                   </div>
                 </form>

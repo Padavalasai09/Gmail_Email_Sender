@@ -310,11 +310,11 @@ function mapGetProspectResults(data: unknown, domain: string, page: number): Pro
   };
 }
 
-async function searchGetProspect(apiKey: string, domain: string, jobTitle: string, page: number) {
+async function searchGetProspect(apiKey: string, domain: string, jobTitles: string[], page: number) {
   const filters: Record<string, unknown> = {
     company: { domain: { include: [domain] } },
   };
-  if (jobTitle) filters.person_job_title = { include: [jobTitle] };
+  if (jobTitles.length > 0) filters.person_job_title = { include: jobTitles };
 
   const { data } = await postProviderJson(
     "getprospect",
@@ -356,11 +356,11 @@ function parseProspeoPendingState(value: unknown): ProspeoPendingState | null {
   };
 }
 
-async function searchProspeoPage(apiKey: string, domain: string, jobTitle: string, page: number) {
+async function searchProspeoPage(apiKey: string, domain: string, jobTitles: string[], page: number) {
   const filters: Record<string, unknown> = {
     company: { websites: { include: [domain] } },
   };
-  if (jobTitle) filters.person_job_title = { include: [jobTitle] };
+  if (jobTitles.length > 0) filters.person_job_title = { include: jobTitles };
 
   const { data: searchData } = await postProviderJson(
     "prospeo",
@@ -558,10 +558,26 @@ export async function POST(request: NextRequest, context: { params: { provider: 
     return NextResponse.json({ error: "Enter a valid company domain, such as example.com." }, { status: 400 });
   }
 
-  const jobTitle = typeof payload.jobTitle === "string" ? payload.jobTitle.trim().replace(/\s+/g, " ") : "";
-  if (jobTitle.length > 100 || (jobTitle.length > 0 && jobTitle.length < 2)) {
-    return NextResponse.json({ error: "The job title filter must be between 2 and 100 characters." }, { status: 400 });
+  if (payload.jobTitles !== undefined && !Array.isArray(payload.jobTitles)) {
+    return NextResponse.json({ error: "Choose valid job-title filters." }, { status: 400 });
   }
+  const rawJobTitles = Array.isArray(payload.jobTitles)
+    ? payload.jobTitles
+    : typeof payload.jobTitle === "string" ? [payload.jobTitle] : [];
+  if (rawJobTitles.some((value) => typeof value !== "string")) {
+    return NextResponse.json({ error: "Choose valid job-title filters." }, { status: 400 });
+  }
+  const jobTitles = Array.from(new Map(
+    rawJobTitles
+      .filter((value): value is string => typeof value === "string")
+      .map((value) => value.trim().replace(/\s+/g, " "))
+      .filter((value) => value.length >= 2 && value.length <= 100)
+      .map((value) => [value.toLowerCase(), value]),
+  ).values());
+  if (jobTitles.length > 12 || jobTitles.length !== rawJobTitles.filter((value) => typeof value === "string" && value.trim()).length) {
+    return NextResponse.json({ error: "Use up to 12 valid job-title filters, each between 2 and 100 characters." }, { status: 400 });
+  }
+  const jobTitle = jobTitles.join(", ");
   if (payload.excludePreviouslyShown !== undefined && typeof payload.excludePreviouslyShown !== "boolean") {
     return NextResponse.json({ error: "Invalid previously shown email option." }, { status: 400 });
   }
@@ -627,11 +643,11 @@ export async function POST(request: NextRequest, context: { params: { provider: 
   let pendingProspeoState: ProspeoPendingState | null = null;
   try {
     if (provider === "getprospect") {
-      providerResults = await searchGetProspect(apiKey, domain, jobTitle, page);
+      providerResults = await searchGetProspect(apiKey, domain, jobTitles, page);
     } else {
       let state = cachedProspeoState;
       const searchedThisRequest = !state;
-      if (!state) state = await searchProspeoPage(apiKey, domain, jobTitle, page);
+      if (!state) state = await searchProspeoPage(apiKey, domain, jobTitles, page);
 
       if (!state || state.profiles.length === 0) {
         providerResults = {

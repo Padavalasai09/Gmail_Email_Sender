@@ -25,6 +25,7 @@ export function getSupabaseHeaders(config: SupabaseConfig, extraHeaders: Record<
   return {
     Accept: "application/json",
     apikey: config.apiKey,
+    Authorization: `Bearer ${config.legacyServiceRoleKey || config.apiKey}`,
     ...(config.legacyServiceRoleKey
       ? { Authorization: `Bearer ${config.legacyServiceRoleKey}` }
       : {}),

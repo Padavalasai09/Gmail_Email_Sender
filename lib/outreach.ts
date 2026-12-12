@@ -1,4 +1,4 @@
-export type OutreachRole = "sde1" | "data-engineer";
+export type OutreachRole = "sde1" | "data-engineer" | "ai-ml";
 
 export type SavedJobPost = {
   id: string;
@@ -18,6 +18,7 @@ const LEGACY_RECIPIENTS_KEY = "smart-mail-role-recipients-v1";
 export const OUTREACH_ROLES: { id: OutreachRole; label: string }[] = [
   { id: "sde1", label: "SDE-1" },
   { id: "data-engineer", label: "Data Engineer" },
+  { id: "ai-ml", label: "AI/ML Engineer" },
 ];
 
 export function extractEmails(value: string) {
@@ -75,7 +76,7 @@ function normalizeEmails(value: unknown) {
 function isSavedJobPost(value: unknown): value is SavedJobPost {
   if (!isRecord(value)) return false;
   return typeof value.id === "string"
-    && (value.role === "sde1" || value.role === "data-engineer")
+    && (value.role === "sde1" || value.role === "data-engineer" || value.role === "ai-ml")
     && typeof value.title === "string"
     && typeof value.company === "string"
     && typeof value.url === "string"

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { gmail_v1 } from "googleapis/build/src/apis/gmail";
 import { createOAuthClient } from "@/lib/google";
+import type { OutreachRole } from "@/lib/outreach";
 import {
   getOutreachHistoryUrl,
   getPositiveRepliesTableUrl,
@@ -14,7 +15,7 @@ export const dynamic = "force-dynamic";
 type SentRecord = {
   gmail_thread_id: string;
   recipient_email: string;
-  role: "sde1" | "data-engineer";
+  role: OutreachRole;
   subject: string;
   sent_at: string;
 };
@@ -25,7 +26,7 @@ type PositiveReplyRecord = {
   gmail_thread_id: string;
   reply_from_email: string;
   recipient_email: string;
-  role: "sde1" | "data-engineer";
+  role: OutreachRole;
   reply_at: string;
   sent_at: string;
 };
@@ -200,7 +201,7 @@ export async function GET(request: NextRequest) {
     isRecord(row)
     && typeof row.gmail_thread_id === "string"
     && typeof row.recipient_email === "string"
-    && (row.role === "sde1" || row.role === "data-engineer")
+    && (row.role === "sde1" || row.role === "data-engineer" || row.role === "ai-ml")
     && typeof row.subject === "string"
     && typeof row.sent_at === "string",
   );

@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main>
+      <div class="brand"><span>M</span><strong>Smart Mail</strong></div>
+      <h1>Capture &amp; search this opening</h1>
+      <label>
+        Smart Mail app URL
+        <input id="app-url" type="url" value="http://localhost:3000" />
+      </label>
+      <label>
+        Job link URL (optional; fetch this listing instead of the current tab)
+        <input id="job-url" type="url" placeholder="https://..." />
+      </label>
+      <label>
+        Company website domain (optional)
+        <input id="company-domain" type="text" placeholder="Leave blank to resolve it automatically" />
+      </label>
+      <p class="search-warning">Enter a public job-posting URL to read that listing directly. Employer-hosted links can provide the company domain; portal links use employer metadata or company-name resolution.</p>
+      <p class="search-warning">Searching email providers may use credits. Clicking below starts the search.</p>
+      <button id="capture" type="button">Capture and search</button>
+      <p id="status" role="status"></p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

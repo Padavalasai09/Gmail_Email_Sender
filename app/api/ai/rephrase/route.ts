@@ -32,15 +32,19 @@ export async function POST(request: NextRequest) {
   if (!isRecord(payload) || typeof payload.text !== "string" || typeof payload.role !== "string") {
     return NextResponse.json({ error: "Choose a role and enter an email draft to rephrase." }, { status: 400 });
   }
-  if (payload.role !== "sde1" && payload.role !== "data-engineer") {
-    return NextResponse.json({ error: "Choose SDE-1 or Data Engineer before rephrasing." }, { status: 400 });
+  if (payload.role !== "sde1" && payload.role !== "data-engineer" && payload.role !== "ai-ml") {
+    return NextResponse.json({ error: "Choose a role before rephrasing." }, { status: 400 });
   }
   const text = payload.text.trim();
   if (!text || text.length > 10_000) {
     return NextResponse.json({ error: "The draft must be between 1 and 10,000 characters." }, { status: 400 });
   }
 
-  const role = payload.role === "sde1" ? "SDE-1" : "Data Engineer";
+  const role = payload.role === "sde1"
+    ? "SDE-1"
+    : payload.role === "ai-ml"
+      ? "AI/ML Engineer"
+      : "Data Engineer";
   const prompt = [
     "Rewrite the user's job outreach email to sound clear, professional, warm, and concise.",
     `The role they are applying for is ${role}.`,

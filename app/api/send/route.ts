@@ -60,6 +60,7 @@ export async function POST(request: NextRequest) {
       payload = {
         recipients: formRecipients,
         role: formData.get("role"),
+        resumeRole: formData.get("resumeRole"),
         allowPreviouslySent: formData.get("allowPreviouslySent") === "true",
         subject: formData.get("subject"),
         body: formData.get("body"),
@@ -98,8 +99,11 @@ export async function POST(request: NextRequest) {
   }
 
   const role = payload.role;
-  if (role !== "sde1" && role !== "data-engineer") {
-    return NextResponse.json({ error: "Choose SDE-1 or Data Engineer before sending." }, { status: 400 });
+  if (role !== "sde1" && role !== "data-engineer" && role !== "ai-ml") {
+    return NextResponse.json({ error: "Choose an outreach role before sending." }, { status: 400 });
+  }
+  if (payload.resumeRole !== undefined && payload.resumeRole !== null && payload.resumeRole !== role) {
+    return NextResponse.json({ error: "The selected resume role must match the outreach role." }, { status: 400 });
   }
   if (payload.allowPreviouslySent !== undefined && typeof payload.allowPreviouslySent !== "boolean") {
     return NextResponse.json({ error: "Invalid previously contacted recipient option." }, { status: 400 });
@@ -170,6 +174,9 @@ export async function POST(request: NextRequest) {
   if (typeof body !== "string" || !body.trim()) {
     return NextResponse.json({ error: "Add a message before sending." }, { status: 400 });
   }
+  if (/\{\{(?:job_title|company_name|job_id|job_url)\}\}/.test(body)) {
+    return NextResponse.json({ error: "Replace all job-template placeholders before sending." }, { status: 400 });
+  }
 
   const totalAttachmentBytes = uploadedFiles.reduce((total, file) => total + file.size, 0);
   if (totalAttachmentBytes > MAX_ATTACHMENT_BYTES) {
@@ -183,6 +190,76 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Use PDF, DOC, DOCX, RTF, or TXT files for attachments." }, { status: 400 });
     }
     attachments.push({ file, mimeType, filename: getSafeFilename(file.name) });
+  }
+
+  if (typeof payload.resumeRole === "string" && payload.resumeRole === role) {
+    const resumeUrl = new URL(`${supabase.url}/rest/v1/outreach_resumes`);
+    resumeUrl.searchParams.set("user_email", `eq.${email}`);
+    resumeUrl.searchParams.set("role", `eq.${role}`);
+    resumeUrl.searchParams.set("select", "storage_path,file_name,mime_type");
+    let resumeLookup: Response;
+    try {
+      resumeLookup = await fetch(resumeUrl, {
+        headers: getSupabaseHeaders(supabase),
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      return NextResponse.json({ error: "Could not load the matching resume." }, { status: 502 });
+    }
+    if (!resumeLookup.ok) {
+      console.error("[resume] metadata_lookup_failed", { status: resumeLookup.status });
+      return NextResponse.json({ error: "Could not load the matching resume. Verify the resume storage setup." }, { status: 502 });
+    }
+
+    let resumeRows: unknown;
+    try { resumeRows = await resumeLookup.json(); } catch {
+      return NextResponse.json({ error: "Resume storage returned unreadable metadata." }, { status: 502 });
+    }
+    const resumeRecord = Array.isArray(resumeRows) ? resumeRows[0] : null;
+    if (!isRecord(resumeRecord)
+      || typeof resumeRecord.storage_path !== "string"
+      || typeof resumeRecord.file_name !== "string") {
+      return NextResponse.json({ error: "No saved resume was found for the selected outreach role." }, { status: 422 });
+    }
+
+    const storagePath = resumeRecord.storage_path;
+    const fileName = resumeRecord.file_name;
+    const objectUrl = new URL(
+      `${supabase.url}/storage/v1/object/outreach-resumes/${encodeURIComponent(storagePath).replace(/%2F/g, "/")}`,
+    );
+    let objectResponse: Response;
+    try {
+      objectResponse = await fetch(objectUrl, {
+        headers: getSupabaseHeaders(supabase),
+        cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      return NextResponse.json({ error: "Could not download the matching resume from storage." }, { status: 502 });
+    }
+    if (!objectResponse.ok) {
+      return NextResponse.json({ error: "Could not access the matching resume. Verify private Supabase storage access." }, { status: 502 });
+    }
+
+    const mimeType = typeof resumeRecord.mime_type === "string"
+      ? resumeRecord.mime_type
+      : getAttachmentMimeType(fileName);
+    if (!mimeType) {
+      return NextResponse.json({ error: "The saved resume has an unsupported file type. Replace it on the Resumes page." }, { status: 422 });
+    }
+    const bytes = await objectResponse.arrayBuffer();
+    const resumeFile = new File([bytes], fileName, { type: mimeType });
+    attachments.push({
+      file: resumeFile,
+      mimeType,
+      filename: getSafeFilename(fileName),
+    });
+  }
+
+  const totalAttachmentsBytes = attachments.reduce((total, attachment) => total + attachment.file.size, 0);
+  if (totalAttachmentsBytes > MAX_ATTACHMENT_BYTES) {
+    return NextResponse.json({ error: "Attachments must total 4 MB or less, including the selected resume." }, { status: 413 });
   }
 
   let sentCount = 0;
