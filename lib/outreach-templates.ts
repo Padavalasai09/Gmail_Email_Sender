@@ -1,6 +1,6 @@
 import type { OutreachRole } from "@/lib/outreach";
 
-export const MESSAGE_TEMPLATES = [
+export const EXTENSION_MESSAGE_TEMPLATES = [
   {
     id: "data-engineer",
     role: "data-engineer",
@@ -113,10 +113,74 @@ LinkedIn: https://www.linkedin.com/in/jawaharnaidu8/`,
   body: string;
 }[];
 
+export const MESSAGE_TEMPLATES = [
+  {
+    id: "data-engineer",
+    role: "data-engineer",
+    label: "Data Engineer - 1.5 years",
+    subjects: [
+      "Application for Data Engineer Opportunities",
+      "Referral Request: Data Engineer Opportunities",
+      "Data Engineer | 1.5 Years of Experience",
+    ],
+    body: `Hello,
+
+I hope you are doing well.
+
+I am reaching out to explore potential Data Engineer opportunities at your organization. I have nearly 1.5 years of experience in Data Engineering and am currently working at Infosys as a Digital Specialist Programmer.
+
+I have hands-on experience with Python, SQL, PySpark, Databricks, Azure Data Factory, and building ETL/ELT pipelines.
+
+I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. I have attached my updated resume for your reference.
+
+Thank you for your time and support. I really appreciate your consideration.
+
+Best regards,
+Padavala Sai
+Data Engineer
+Phone: 8519960659
+LinkedIn: https://www.linkedin.com/in/padavala-sai/`,
+  },
+  {
+    id: "sde",
+    role: "sde1",
+    label: "Software Development Engineer (SDE-1) - 1.5 years",
+    subjects: [
+      "Application for SDE-1 Opportunities",
+      "Referral Request: SDE-1 Opportunities",
+      "Software Development Engineer (SDE-1) | 1.5 Years of Experience",
+    ],
+    body: `Hello,
+
+I hope you are doing well.
+
+I am reaching out to explore potential Software Development Engineer (SDE-1) opportunities at your organization. I have nearly 1.5 years of experience and am currently working at Infosys as a Digital Specialist Programmer.
+
+I have hands-on experience with Python, JavaScript, TypeScript, Node.js, REST APIs, SQL, and database management. I also have a strong foundation in Data Structures and Algorithms, problem-solving, and software engineering concepts.
+
+I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. I have attached my updated resume for your reference.
+
+Thank you for your time and support. I really appreciate your consideration.
+
+Best regards,
+Padavala Sai
+Software Engineer
+Phone: 8519960659
+LinkedIn: https://www.linkedin.com/in/padavala-sai/`,
+  },
+  EXTENSION_MESSAGE_TEMPLATES[2],
+] as const satisfies readonly {
+  id: string;
+  role: OutreachRole;
+  label: string;
+  subjects: readonly string[];
+  body: string;
+}[];
+
 export type MessageTemplateId = (typeof MESSAGE_TEMPLATES)[number]["id"];
 
 export function getTemplateForRole(role: OutreachRole) {
-  const template = MESSAGE_TEMPLATES.find((item) => item.role === role);
+  const template = EXTENSION_MESSAGE_TEMPLATES.find((item) => item.role === role);
   if (!template) throw new Error(`No outreach template is configured for role "${role}".`);
   return template;
 }
