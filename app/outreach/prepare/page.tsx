@@ -22,7 +22,8 @@ type PrepareResponse = {
   draft?: string;
   resume?: Record<string, unknown> | null;
   excludedPreviouslyContacted?: number;
-  searchStage?: "manager-and-talent" | "engineering-fallback";
+  searchStage?: "manager-and-talent" | "engineering-fallback" | "related-role-fallback";
+  relatedTitlesSearched?: string[];
 };
 
 export default function PrepareOutreachPage() {
@@ -40,6 +41,7 @@ export default function PrepareOutreachPage() {
   const [draft, setDraft] = useState("");
   const [resume, setResume] = useState<Record<string, unknown> | null>(null);
   const [searchStage, setSearchStage] = useState<PrepareResponse["searchStage"]>();
+  const [relatedTitlesSearched, setRelatedTitlesSearched] = useState<string[]>([]);
   const [selectedEmails, setSelectedEmails] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
@@ -55,6 +57,7 @@ export default function PrepareOutreachPage() {
     setSent(false);
     setError("");
     setProviderErrors([]);
+    setRelatedTitlesSearched([]);
     try {
       const response = await fetch("/api/outreach/prepare", {
         method: "POST",
@@ -64,6 +67,8 @@ export default function PrepareOutreachPage() {
       });
       const data: PrepareResponse = await response.json();
       setProviderErrors(data.providerErrors || []);
+      setRelatedTitlesSearched(data.relatedTitlesSearched || []);
+      setSearchStage(data.searchStage);
       if (!response.ok) throw new Error(data.error || "Could not prepare outreach.");
       setJob(data.job || null);
       setRole(data.role || null);
@@ -71,7 +76,6 @@ export default function PrepareOutreachPage() {
       setSubject(data.subject || "");
       setDraft(data.draft || "");
       setResume(data.resume || null);
-      setSearchStage(data.searchStage);
       setSelectedEmails((data.leads || []).map((lead) => lead.email));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not prepare outreach.");
@@ -143,9 +147,12 @@ export default function PrepareOutreachPage() {
         <section className="feature-hero">
           <p className="eyebrow"><span className="eyebrow-mark" /> EXTENSION OUTREACH</p>
           <h1>Review captured contacts<br /><span>before outreach.</span></h1>
-          <p>Provider credits may be used. The workflow searches managers and talent teams first, then tries relevant engineers only if no new contacts are available.</p>
+          <p>Provider credits may be used. The workflow searches managers and talent teams, then direct and description-matched related roles if no new contacts are available.</p>
         </section>
         {error && <p className="reply-global-error" role="alert">{error}</p>}
+        {error && relatedTitlesSearched.length > 0 && (
+          <p className="feature-notice" role="status">Related titles searched: {relatedTitlesSearched.join(", ")}</p>
+        )}
         {leads.length === 0 ? (
           <section className="feature-card">
             <div className="feature-heading"><div><p className="eyebrow">CONTACT SEARCH</p><h2>Prepare outreach</h2></div></div>
@@ -163,7 +170,9 @@ export default function PrepareOutreachPage() {
               <p><strong>{String(job?.company || "")}</strong> · {String(job?.location || "")}</p>
               <p className="extracted-email-note">Company domain: {String(job?.company_domain || "not resolved")}</p>
               <p className="extracted-email-note">
-                {searchStage === "engineering-fallback"
+                {searchStage === "related-role-fallback"
+                  ? `No new manager, talent, or direct-engineer contacts were available. Related titles from the job description: ${relatedTitlesSearched.join(", ")}.`
+                  : searchStage === "engineering-fallback"
                   ? "No new manager or talent-team contacts were available, so these are role-specific engineering contacts."
                   : "Contacts were found through the manager and talent-team search."}
               </p>

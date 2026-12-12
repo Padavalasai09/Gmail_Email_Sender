@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getGoogleAccountEmail } from "@/lib/google-session";
 import { generateWithGemini, GeminiError } from "@/lib/gemini";
-import { normalizeCompanyDomain } from "@/lib/job-outreach";
+import { getRelevantRelatedTitles, normalizeCompanyDomain } from "@/lib/job-outreach";
 import { getTemplateForRole } from "@/lib/outreach-templates";
 import type { OutreachRole } from "@/lib/outreach";
 import { getSupabaseConfig, getSupabaseHeaders } from "@/lib/supabase-rest";
@@ -194,6 +194,7 @@ export async function POST(request: NextRequest) {
     job.company_domain = domain;
   }
   const title = typeof job.title === "string" ? job.title : "";
+  const description = typeof job.description === "string" ? job.description : "";
   const role: OutreachRole = job.role === "data-engineer" || job.role === "ai-ml"
     ? job.role
     : "sde1";
@@ -238,8 +239,10 @@ export async function POST(request: NextRequest) {
     sde1: ["Senior Software Engineer", "Staff Software Engineer", "Senior SDE", "Software Engineer", "Tech Lead"],
   };
   const providerErrors: string[] = [];
+  const searchedEmails = new Set<string>();
 
   async function searchContacts(jobTitles: string[]) {
+    if (jobTitles.length === 0) return [];
     const found: Lead[] = [];
     for (const provider of providers) {
       try {
@@ -258,7 +261,9 @@ export async function POST(request: NextRequest) {
         for (const item of data.results) {
           if (!isRecord(item) || typeof item.email !== "string") continue;
           const email = item.email.trim();
-          if (!email || found.some((lead) => lead.email.toLowerCase() === email.toLowerCase())) continue;
+          const normalizedEmail = email.toLowerCase();
+          if (!email || searchedEmails.has(normalizedEmail)) continue;
+          searchedEmails.add(normalizedEmail);
           found.push({
             name: typeof item.name === "string" ? item.name : "Name unavailable",
             position: typeof item.position === "string" ? item.position : "",
@@ -315,7 +320,8 @@ export async function POST(request: NextRequest) {
   let candidates: Lead[] = [];
   let leads: Lead[] = [];
   let excludedPreviouslyContacted = 0;
-  let searchStage: "manager-and-talent" | "engineering-fallback" = "manager-and-talent";
+  let searchStage: "manager-and-talent" | "engineering-fallback" | "related-role-fallback" = "manager-and-talent";
+  let relatedTitlesSearched: string[] = [];
   try {
     candidates = await searchContacts(priorityTitles[role]);
     leads = await excludePreviouslyContacted(candidates);
@@ -326,6 +332,15 @@ export async function POST(request: NextRequest) {
       excludedPreviouslyContacted += candidates.length - leads.length;
       searchStage = "engineering-fallback";
     }
+    if (leads.length === 0) {
+      const alreadySearched = new Set([...priorityTitles[role], ...fallbackTitles[role]].map((item) => item.toLowerCase()));
+      relatedTitlesSearched = getRelevantRelatedTitles(role, title, description)
+        .filter((item) => !alreadySearched.has(item.toLowerCase()));
+      candidates = await searchContacts(relatedTitlesSearched);
+      leads = await excludePreviouslyContacted(candidates);
+      excludedPreviouslyContacted += candidates.length - leads.length;
+      searchStage = "related-role-fallback";
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not check previous recipients.";
     return withExtensionCors(NextResponse.json({ error: message }, { status: 502 }), request);
@@ -333,9 +348,11 @@ export async function POST(request: NextRequest) {
 
   if (leads.length === 0) {
     return withExtensionCors(NextResponse.json({
-      error: "No new contacts were found.",
+      error: "No new contacts were found after searching managers, talent teams, direct role engineers, and related job-description roles.",
       providerErrors,
       job,
+      searchStage,
+      relatedTitlesSearched,
     }, { status: 404 }), request);
   }
 
@@ -427,6 +444,7 @@ export async function POST(request: NextRequest) {
     leads,
     excludedPreviouslyContacted,
     searchStage,
+    relatedTitlesSearched,
     subject,
     draft,
     resume,
