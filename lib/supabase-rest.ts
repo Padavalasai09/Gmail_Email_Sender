@@ -51,3 +51,7 @@ export function getOutreachContactsUrl(config: SupabaseConfig, userEmail: string
 export function getOutreachContactsTableUrl(config: SupabaseConfig) {
   return new URL(`${config.url}/rest/v1/outreach_contact_history`);
 }
+
+export function getPositiveRepliesTableUrl(config: SupabaseConfig) {
+  return new URL(`${config.url}/rest/v1/outreach_positive_replies`);
+}

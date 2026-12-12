@@ -30,6 +30,7 @@ type ThreadMessage = {
 type InsightsResponse = {
   insights?: GmailInsight[];
   error?: string;
+  storageWarning?: string | null;
 };
 
 export default function InsightsPage() {
@@ -37,6 +38,7 @@ export default function InsightsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [connected, setConnected] = useState<boolean | null>(null);
+  const [storageWarning, setStorageWarning] = useState("");
   const [roleFilter, setRoleFilter] = useState<OutreachRole | "all">("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "replied" | "awaiting" | "referral">("all");
   const [outcomeFilter, setOutcomeFilter] = useState<"all" | ReplyStatus>("all");
@@ -58,9 +60,11 @@ export default function InsightsPage() {
       const data: InsightsResponse = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not load Gmail insights.");
       setInsights(data.insights || []);
+      setStorageWarning(data.storageWarning || "");
       setConnected(true);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not load Gmail insights.");
+      setStorageWarning("");
       setConnected(false);
     } finally {
       setLoading(false);
@@ -203,6 +207,7 @@ export default function InsightsPage() {
 
           {replyNotice && <p className="reply-global-notice" role="status">{replyNotice}</p>}
           {replyError && <p className="reply-global-error" role="alert">{replyError}</p>}
+          {storageWarning && <p className="insights-storage-warning" role="status">{storageWarning}</p>}
 
           {error && (
             <div className="insights-error" role="alert">

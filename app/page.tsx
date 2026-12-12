@@ -26,7 +26,10 @@ type ParsedRecipients = {
   invalid: string[];
 };
 
-type HunterLead = {
+type EmailSearchProvider = "hunter" | "getprospect" | "prospeo";
+type ExternalEmailSearchProvider = Exclude<EmailSearchProvider, "hunter">;
+
+type EmailSearchLead = {
   name: string;
   position: string;
   email: string;
@@ -36,16 +39,27 @@ type HunterLead = {
   provenance: string;
 };
 
-type HunterSearchResponse = {
+type EmailSearchResponse = {
   domain?: string;
   organization?: string;
-  results?: HunterLead[];
+  results?: EmailSearchLead[];
   error?: string;
   cacheSaved?: boolean;
   pagesScanned?: number;
   skippedExisting?: number;
   exhausted?: boolean;
   excludePreviouslyShown?: boolean;
+  creditsConsumed?: number | null;
+  profilesSearched?: number;
+  profilesProcessed?: number;
+  pendingProfiles?: number;
+  retryAfterSeconds?: number | null;
+  rateLimit?: {
+    minuteRequestsLeft: number | null;
+    dailyRequestsLeft: number | null;
+    minuteResetSeconds: number | null;
+    dailyResetSeconds: number | null;
+  } | null;
   warning?: string | null;
 };
 
@@ -62,6 +76,11 @@ const HUNTER_API_KEY_OPTIONS: HunterApiKeyOption[] = [
 
 const EMAIL_PATTERN = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
 const CONFETTI_COLORS = ["#6b9ce7", "#70cdb4", "#f0bb62", "#e98791", "#a58be3"];
+const EMAIL_SEARCH_PROVIDER_LABELS: Record<EmailSearchProvider, string> = {
+  hunter: "Hunter.io",
+  getprospect: "GetProspect",
+  prospeo: "Prospeo",
+};
 
 const MESSAGE_TEMPLATES = [
   {
@@ -183,6 +202,17 @@ function csvCell(value: string | number | null) {
   return `"${safeText.replace(/"/g, '""')}"`;
 }
 
+function formatWaitDuration(totalSeconds: number) {
+  const days = Math.floor(totalSeconds / 86_400);
+  const hours = Math.floor((totalSeconds % 86_400) / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
+
 export default function Home() {
   const [status, setStatus] = useState<Status | null>(null);
   const [roleId, setRoleId] = useState<OutreachRole>("data-engineer");
@@ -199,6 +229,17 @@ export default function Home() {
   const [celebrationCount, setCelebrationCount] = useState<number | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [repeatSendPrompt, setRepeatSendPrompt] = useState<RepeatSendPrompt | null>(null);
+  const [emailSearchProvider, setEmailSearchProvider] = useState<EmailSearchProvider>("hunter");
+  const [providerConfigured, setProviderConfigured] = useState<Record<ExternalEmailSearchProvider, boolean | null>>({
+    getprospect: null,
+    prospeo: null,
+  });
+  const [providerConfigError, setProviderConfigError] = useState<Record<ExternalEmailSearchProvider, string>>({
+    getprospect: "",
+    prospeo: "",
+  });
+  const [prospeoWaitUntil, setProspeoWaitUntil] = useState(0);
+  const [prospeoWaitSeconds, setProspeoWaitSeconds] = useState(0);
   const [hunterDomain, setHunterDomain] = useState("");
   const [hunterJobTitle, setHunterJobTitle] = useState("");
   const [hunterVerificationStatus, setHunterVerificationStatus] = useState("");
@@ -206,7 +247,7 @@ export default function Home() {
   const [hunterKeyId, setHunterKeyId] = useState("jawahar");
   const [hunterExcludePreviouslyShown, setHunterExcludePreviouslyShown] = useState(true);
   const [hunterOrganization, setHunterOrganization] = useState("");
-  const [hunterResults, setHunterResults] = useState<HunterLead[]>([]);
+  const [hunterResults, setHunterResults] = useState<EmailSearchLead[]>([]);
   const [hunterResultsSearchKey, setHunterResultsSearchKey] = useState("");
   const [hunterSearching, setHunterSearching] = useState(false);
   const [hunterSearched, setHunterSearched] = useState(false);
@@ -232,6 +273,22 @@ export default function Home() {
   }, [celebrationCount]);
 
   useEffect(() => {
+    if (prospeoWaitUntil <= 0) {
+      setProspeoWaitSeconds(0);
+      return;
+    }
+
+    const updateRemaining = () => {
+      const remaining = Math.max(0, Math.ceil((prospeoWaitUntil - Date.now()) / 1000));
+      setProspeoWaitSeconds(remaining);
+      if (remaining === 0) setProspeoWaitUntil(0);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 1000);
+    return () => window.clearInterval(timer);
+  }, [prospeoWaitUntil]);
+
+  useEffect(() => {
     fetch("/api/status")
       .then((response) => response.json())
       .then(setStatus)
@@ -252,6 +309,24 @@ export default function Home() {
       .catch((error: unknown) => {
         setHunterError(error instanceof Error ? error.message : "Could not load Hunter API key options.");
       });
+  }, []);
+
+  useEffect(() => {
+    const providers: ExternalEmailSearchProvider[] = ["getprospect", "prospeo"];
+    providers.forEach((provider) => {
+      fetch(`/api/email-search/${provider}`)
+        .then(async (response) => {
+          const data: { configured?: boolean; error?: string } = await response.json();
+          if (!response.ok) throw new Error(data.error || `Could not check ${EMAIL_SEARCH_PROVIDER_LABELS[provider]} configuration.`);
+          setProviderConfigured((current) => ({ ...current, [provider]: data.configured === true }));
+        })
+        .catch((error: unknown) => {
+          setProviderConfigError((current) => ({
+            ...current,
+            [provider]: error instanceof Error ? error.message : `Could not check ${EMAIL_SEARCH_PROVIDER_LABELS[provider]} configuration.`,
+          }));
+        });
+    });
   }, []);
 
   function addRecipients(value: string) {
@@ -473,14 +548,47 @@ export default function Home() {
     setHunterError("");
   }
 
+  function changeEmailSearchProvider(value: string) {
+    if (value !== "hunter" && value !== "getprospect" && value !== "prospeo") return;
+    setEmailSearchProvider(value);
+    setHunterResults([]);
+    setHunterResultsSearchKey("");
+    setHunterOrganization("");
+    setHunterSearched(false);
+    setHunterExhausted(false);
+    setHunterError("");
+    setHunterMessage("");
+    setHunterRecipientMessage("");
+  }
+
   function getHunterSearchKey() {
     return JSON.stringify([
+      emailSearchProvider,
       hunterDomain.trim().toLowerCase(),
       hunterJobTitle.trim().replace(/\s+/g, " ").toLowerCase(),
-      hunterVerificationStatus,
-      hunterKeyId,
+      emailSearchProvider === "hunter" ? hunterVerificationStatus : "",
+      emailSearchProvider === "hunter" ? hunterKeyId : "",
       hunterExcludePreviouslyShown,
     ]);
+  }
+
+  function applyProspeoWait(seconds: number | null | undefined) {
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return false;
+    setProspeoWaitUntil(Date.now() + Math.ceil(seconds) * 1000);
+    return true;
+  }
+
+  function applyProspeoRateLimit(rateLimit: EmailSearchResponse["rateLimit"]) {
+    if (!rateLimit) return false;
+    if (rateLimit.dailyRequestsLeft === 0) {
+      applyProspeoWait(rateLimit.dailyResetSeconds ?? 60);
+      return true;
+    }
+    if (rateLimit.minuteRequestsLeft === 0) {
+      applyProspeoWait(rateLimit.minuteResetSeconds ?? 60);
+      return true;
+    }
+    return false;
   }
 
   async function loadHunterSearch(appendResults = false) {
@@ -497,61 +605,141 @@ export default function Home() {
       setHunterResults([]);
     }
 
+    const pageResults: EmailSearchLead[] = [];
+    let totalPagesScanned = 0;
+    let totalSkipped = 0;
+    let totalCredits = 0;
+    let hasReportedCredits = false;
+    let profilesProcessed = 0;
+    let pendingProfiles = 0;
+    let exhausted = false;
+    let organization = hunterDomain;
+    let warning = "";
+    let requestError = "";
+    let rateLimit: EmailSearchResponse["rateLimit"] = null;
+    let requestCount = 0;
+    let lastProspeoRequestAt = 0;
+
     try {
-      const response = await fetch("/api/hunter/search", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          domain: hunterDomain,
-          jobTitle: hunterJobTitle,
-          verificationStatus: hunterVerificationStatus,
-          hunterKeyId,
-          excludePreviouslyShown: hunterExcludePreviouslyShown,
-        }),
-      });
-      const data: HunterSearchResponse = await response.json();
+      const searchPath = emailSearchProvider === "hunter"
+        ? "/api/hunter/search"
+        : `/api/email-search/${emailSearchProvider}`;
+      const requestLimit = emailSearchProvider === "prospeo" ? 20 : 1;
+      for (let index = 0; index < requestLimit; index += 1) {
+        if (emailSearchProvider === "prospeo" && lastProspeoRequestAt > 0) {
+          const delay = 1100 - (Date.now() - lastProspeoRequestAt);
+          if (delay > 0) await new Promise((resolve) => window.setTimeout(resolve, delay));
+        }
 
-      if (!response.ok) {
-        throw new Error(data.error || "Hunter search failed.");
-      }
-
-      setHunterOrganization(data.organization || data.domain || hunterDomain);
-      const pageResults = data.results || [];
-      if (shouldAppend) {
-        setHunterResults((current) => {
-          const knownEmails = new Set(current.map((lead) => lead.email.toLowerCase()));
-          const merged = [...current];
-          for (const lead of pageResults) {
-            const emailKey = lead.email.toLowerCase();
-            if (knownEmails.has(emailKey)) continue;
-            knownEmails.add(emailKey);
-            merged.push(lead);
-          }
-          return merged;
+        lastProspeoRequestAt = emailSearchProvider === "prospeo" ? Date.now() : 0;
+        const response = await fetch(searchPath, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            domain: hunterDomain,
+            jobTitle: hunterJobTitle,
+            verificationStatus: hunterVerificationStatus,
+            hunterKeyId,
+            excludePreviouslyShown: hunterExcludePreviouslyShown,
+          }),
         });
-      } else {
-        setHunterResults(pageResults);
+        const data: EmailSearchResponse = await response.json();
+        requestCount += 1;
+
+        if (!response.ok) {
+          const errorMessage = data.error || `${EMAIL_SEARCH_PROVIDER_LABELS[emailSearchProvider]} search failed.`;
+          const queuedMessage = emailSearchProvider === "prospeo" && typeof data.pendingProfiles === "number"
+            ? ` ${data.pendingProfiles} contacts remain queued.`
+            : "";
+          if (emailSearchProvider === "prospeo" && requestCount > 1) {
+            requestError = `${errorMessage}${queuedMessage}`;
+            if (response.status === 429) applyProspeoWait(data.retryAfterSeconds ?? 60);
+            break;
+          }
+          if (emailSearchProvider === "prospeo" && response.status === 429) {
+            applyProspeoWait(data.retryAfterSeconds ?? 60);
+          }
+          throw new Error(`${errorMessage}${queuedMessage}`);
+        }
+
+        pageResults.push(...(data.results || []));
+        totalPagesScanned += data.pagesScanned || 0;
+        totalSkipped += data.skippedExisting || 0;
+        profilesProcessed += data.profilesProcessed || 0;
+        pendingProfiles = data.pendingProfiles || 0;
+        exhausted = Boolean(data.exhausted);
+        organization = data.organization || data.domain || organization;
+        warning = data.warning || warning;
+        rateLimit = data.rateLimit || rateLimit;
+        if (typeof data.creditsConsumed === "number") {
+          totalCredits += data.creditsConsumed;
+          hasReportedCredits = true;
+        }
+
+        const limitReached = emailSearchProvider === "prospeo" && applyProspeoRateLimit(data.rateLimit);
+        if (emailSearchProvider !== "prospeo" || pendingProfiles === 0 || exhausted || limitReached) break;
+        if (requestCount === requestLimit && pendingProfiles > 0 && rateLimit?.minuteRequestsLeft == null) {
+          applyProspeoWait(rateLimit?.minuteResetSeconds ?? 60);
+        }
+        setHunterMessage(`Prospeo is processing contact ${profilesProcessed} of up to 20; ${pendingProfiles} remain queued.`);
       }
+
+      if (emailSearchProvider === "prospeo" && lastProspeoRequestAt > 0) {
+        const delay = 1100 - (Date.now() - lastProspeoRequestAt);
+        if (delay > 0) await new Promise((resolve) => window.setTimeout(resolve, delay));
+      }
+
+      if (requestCount === 0) return;
+      setHunterOrganization(organization);
+      setHunterResults((current) => {
+        const merged = shouldAppend ? [...current] : [];
+        const knownEmails = new Set(merged.map((lead) => lead.email.toLowerCase()));
+        for (const lead of pageResults) {
+          const emailKey = lead.email.toLowerCase();
+          if (knownEmails.has(emailKey)) continue;
+          knownEmails.add(emailKey);
+          merged.push(lead);
+        }
+        return merged;
+      });
       setHunterResultsSearchKey(searchKey);
-      setHunterExhausted(Boolean(data.exhausted));
+      setHunterExhausted(exhausted);
       setHunterSearched(true);
       const resultCount = pageResults.length;
-      const pagesScanned = data.pagesScanned || 0;
-      const skippedExisting = data.skippedExisting || 0;
+      const providerLabel = EMAIL_SEARCH_PROVIDER_LABELS[emailSearchProvider];
       const summary = resultCount > 0
         ? `${shouldAppend ? "Loaded" : "Found"} ${resultCount} ${hunterExcludePreviouslyShown ? "new email" : "email"}${resultCount === 1 ? "" : "s"}.`
-        : data.exhausted
-          ? hunterExcludePreviouslyShown
-            ? "No new emails remain for this search."
-            : "No matching emails remain for this search."
-          : "No new emails were found.";
-      const details = hunterExcludePreviouslyShown
-        ? `Scanned ${pagesScanned} Hunter page${pagesScanned === 1 ? "" : "s"} and skipped ${skippedExisting} previously shown email${skippedExisting === 1 ? "" : "s"}.`
-        : `Scanned ${pagesScanned} search page${pagesScanned === 1 ? "" : "s"}; previously shown emails were allowed.`;
-      setHunterMessage([summary, details, data.warning].filter(Boolean).join(" "));
+        : emailSearchProvider === "prospeo" && profilesProcessed > 0
+          ? `Processed ${profilesProcessed} Prospeo profiles; no new verified emails were found.`
+          : exhausted
+            ? hunterExcludePreviouslyShown
+              ? "No new emails remain for this search."
+              : "No matching emails remain for this search."
+            : "No new emails were found.";
+      const details = emailSearchProvider === "prospeo"
+        ? `${pendingProfiles} Prospeo contact${pendingProfiles === 1 ? "" : "s"} remain queued${totalSkipped > 0
+          ? `; skipped ${totalSkipped} previously shown email${totalSkipped === 1 ? "" : "s"}`
+          : ""}.`
+        : hunterExcludePreviouslyShown
+          ? `Scanned ${totalPagesScanned} ${providerLabel} page${totalPagesScanned === 1 ? "" : "s"} and skipped ${totalSkipped} previously shown email${totalSkipped === 1 ? "" : "s"}.`
+          : `Scanned ${totalPagesScanned} ${providerLabel} page${totalPagesScanned === 1 ? "" : "s"}; previously shown emails were allowed.`;
+      const creditDetails = hasReportedCredits
+        ? `${providerLabel} reported ${totalCredits} credit${totalCredits === 1 ? "" : "s"} used.`
+        : "";
+      const rateDetails = emailSearchProvider === "prospeo" && rateLimit?.minuteRequestsLeft === 0
+        ? "The minute enrichment quota is exhausted; queued contacts will be available after the reset."
+        : emailSearchProvider === "prospeo" && rateLimit?.dailyRequestsLeft === 0
+          ? "The daily enrichment quota is exhausted; queued contacts will be available after the reset."
+          : "";
+      setHunterMessage([summary, details, creditDetails, rateDetails, warning].filter(Boolean).join(" "));
+      if (requestError) setHunterError(requestError);
     } catch (error) {
-      setHunterError(error instanceof Error ? error.message : "Could not complete the Hunter search.");
+      setHunterError(error instanceof Error ? error.message : `Could not complete the ${EMAIL_SEARCH_PROVIDER_LABELS[emailSearchProvider]} search.`);
     } finally {
+      if (emailSearchProvider === "prospeo" && lastProspeoRequestAt > 0) {
+        const delay = 1100 - (Date.now() - lastProspeoRequestAt);
+        if (delay > 0) await new Promise((resolve) => window.setTimeout(resolve, delay));
+      }
       setHunterSearching(false);
     }
   }
@@ -563,19 +751,22 @@ export default function Home() {
       setHunterMessage("No more results remain for this search.");
       return;
     }
-    if (appendResults && !window.confirm("Fetch up to 20 more results for this search? This may scan multiple pages and use Hunter credits.")) {
+    if (emailSearchProvider === "hunter" && appendResults && !window.confirm(getSearchConfirmation(appendResults))) {
       return;
     }
     await loadHunterSearch(appendResults);
   }
 
+  function getSearchConfirmation(appendResults: boolean) {
+    return appendResults
+      ? "Fetch up to 20 more results for this search? This may scan multiple pages and use Hunter credits."
+      : "Search Hunter with the current filters? This may scan multiple pages and use credits.";
+  }
+
   function refreshHunterSearch() {
     const appendResults = hunterSearched && hunterResultsSearchKey === getHunterSearchKey();
     if (appendResults && hunterExhausted) return;
-    const confirmation = appendResults
-      ? "Fetch up to 20 more results for this search? This may scan multiple pages and use Hunter credits."
-      : "Search Hunter with the current filters? This may scan multiple pages and use credits.";
-    if (window.confirm(confirmation)) {
+    if (window.confirm(getSearchConfirmation(appendResults))) {
       void loadHunterSearch(appendResults);
     }
   }
@@ -654,13 +845,18 @@ export default function Home() {
     const fileDomain = hunterDomain.trim().toLowerCase().replace(/[^a-z0-9.-]+/g, "-") || "company";
 
     link.href = url;
-    link.download = `hunter-${fileDomain}-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `${emailSearchProvider}-${fileDomain}-${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(link);
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  const providerName = EMAIL_SEARCH_PROVIDER_LABELS[emailSearchProvider];
+  const providerBatchSize = emailSearchProvider === "getprospect" ? 25 : 20;
+  const selectedProviderConfigured = emailSearchProvider === "hunter"
+    ? hunterApiKeys.find((key) => key.id === hunterKeyId)?.configured !== false
+    : providerConfigured[emailSearchProvider] === true;
   const selectedTemplate = MESSAGE_TEMPLATES.find((template) => template.id === selectedTemplateId);
 
   return (
@@ -1077,7 +1273,7 @@ export default function Home() {
         <section className="hunter-card" aria-labelledby="hunter-title">
           <div className="hunter-heading">
             <div>
-              <p className="eyebrow">EMAIL SEARCH · HUNTER.IO</p>
+              <p className="eyebrow">EMAIL SEARCH · {providerName.toUpperCase()}</p>
               <h2 id="hunter-title">Find professional emails</h2>
               <p className="hunter-description">
                 Search a company domain and job title, skip previously shown emails, and add contacts to the composer.
@@ -1098,12 +1294,26 @@ export default function Home() {
           </div>
 
           <form className="hunter-search-form" onSubmit={searchHunter}>
+            <label className="form-field" htmlFor="email-search-provider">
+              <span className="field-heading"><span>Provider</span></span>
+              <select
+                id="email-search-provider"
+                value={emailSearchProvider}
+                disabled={hunterSearching || hunterClearing}
+                onChange={(event) => changeEmailSearchProvider(event.target.value)}
+              >
+                <option value="hunter">Hunter.io</option>
+                <option value="getprospect">GetProspect</option>
+                <option value="prospeo">Prospeo</option>
+              </select>
+            </label>
             <label className="form-field" htmlFor="hunter-domain">
               <span className="field-heading"><span>Company domain</span></span>
               <input
                 id="hunter-domain"
                 type="text"
                 value={hunterDomain}
+                disabled={hunterSearching || hunterClearing}
                 onChange={(event) => setHunterDomain(event.target.value)}
                 placeholder="example.com"
                 autoComplete="url"
@@ -1116,39 +1326,46 @@ export default function Home() {
                 id="hunter-job-title"
                 type="text"
                 value={hunterJobTitle}
+                disabled={hunterSearching || hunterClearing}
                 onChange={(event) => setHunterJobTitle(event.target.value)}
                 placeholder="Data Engineer"
                 maxLength={100}
               />
             </label>
-            <label className="form-field" htmlFor="hunter-verification">
-              <span className="field-heading"><span>Verification status</span></span>
-              <select
-                id="hunter-verification"
-                value={hunterVerificationStatus}
-                onChange={(event) => setHunterVerificationStatus(event.target.value)}
-              >
-                <option value="">Any status</option>
-                <option value="valid">Valid</option>
-                <option value="accept_all">Accept-all</option>
-                <option value="unknown">Unknown</option>
-              </select>
-            </label>
-            <label className="form-field" htmlFor="hunter-api-key">
-              <span className="field-heading"><span>Hunter account</span></span>
-              <select
-                id="hunter-api-key"
-                value={hunterKeyId}
-                onChange={(event) => setHunterKeyId(event.target.value)}
-                required
-              >
-                {hunterApiKeys.map((key) => (
-                  <option key={key.id} value={key.id}>
-                    {key.label}{key.configured === false ? " (not configured)" : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {emailSearchProvider === "hunter" && (
+              <>
+                <label className="form-field" htmlFor="hunter-verification">
+                  <span className="field-heading"><span>Verification status</span></span>
+                  <select
+                    id="hunter-verification"
+                    value={hunterVerificationStatus}
+                    disabled={hunterSearching || hunterClearing}
+                    onChange={(event) => setHunterVerificationStatus(event.target.value)}
+                  >
+                    <option value="">Any status</option>
+                    <option value="valid">Valid</option>
+                    <option value="accept_all">Accept-all</option>
+                    <option value="unknown">Unknown</option>
+                  </select>
+                </label>
+                <label className="form-field" htmlFor="hunter-api-key">
+                  <span className="field-heading"><span>Hunter account</span></span>
+                  <select
+                    id="hunter-api-key"
+                    value={hunterKeyId}
+                    disabled={hunterSearching || hunterClearing}
+                    onChange={(event) => setHunterKeyId(event.target.value)}
+                    required
+                  >
+                    {hunterApiKeys.map((key) => (
+                      <option key={key.id} value={key.id}>
+                        {key.label}{key.configured === false ? " (not configured)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </>
+            )}
             <button
               className="primary-button hunter-search-button"
               type="submit"
@@ -1156,17 +1373,21 @@ export default function Home() {
                 hunterSearching
                 || hunterClearing
                 || !status?.connected
-                || !hunterKeyId
+                || (emailSearchProvider === "hunter" && !hunterKeyId)
+                || !selectedProviderConfigured
+                || (emailSearchProvider === "prospeo" && prospeoWaitSeconds > 0)
                 || (hunterSearched && hunterResultsSearchKey === getHunterSearchKey() && hunterExhausted)
               }
             >
-              {hunterSearching
+              {prospeoWaitSeconds > 0 && emailSearchProvider === "prospeo"
+                ? `Prospeo ready in ${formatWaitDuration(prospeoWaitSeconds)}`
+                : hunterSearching
                 ? "Searching..."
                 : hunterSearched && hunterResultsSearchKey === getHunterSearchKey()
                   ? hunterExhausted
                     ? "No more results"
-                    : "Find next 20 results"
-                  : "Search Hunter"}
+                    : `Find next ${providerBatchSize} results`
+                  : `Search ${providerName}`}
             </button>
           </form>
 
@@ -1182,9 +1403,23 @@ export default function Home() {
 
           <p className="hunter-usage-note">
             {status?.connected
-              ? hunterExcludePreviouslyShown
-                ? "Up to 20 new results per batch, fetched in 10-result pages. Finding more appends the next results; your Hunter plan and credits determine what is available."
-                : "Up to 20 results per batch, fetched in 10-result pages. Finding more appends the next results and may use Hunter credits."
+              ? emailSearchProvider === "prospeo" && prospeoWaitSeconds > 0
+                ? `Prospeo has reached a request limit. Try again in about ${formatWaitDuration(prospeoWaitSeconds)}; queued contacts are saved.`
+                : emailSearchProvider === "hunter"
+                ? hunterExcludePreviouslyShown
+                  ? "Up to 20 new results per batch, fetched in 10-result pages. Finding more appends the next results; your Hunter plan and credits determine what is available."
+                  : "Up to 20 results per batch, fetched in 10-result pages. Finding more appends the next results and may use Hunter credits."
+                : emailSearchProvider === "getprospect"
+                  ? providerConfigured.getprospect
+                    ? "Up to 25 contacts per page. GetProspect may use one email credit for each newly revealed work address; only valid work emails are shown."
+                    : providerConfigError.getprospect || (providerConfigured.getprospect === null
+                      ? "Checking GetProspect configuration..."
+                      : "Set GETPROSPECT_API_KEY in the server environment and restart the app to enable GetProspect.")
+                  : providerConfigured.prospeo
+                    ? "Prospeo enriches one person per request, paced at least one second apart. Each search page has up to 25 people; remaining contacts stay queued. Search may cost 1 credit per page plus 1 per verified email revealed. No phone numbers are requested."
+                    : providerConfigError.prospeo || (providerConfigured.prospeo === null
+                      ? "Checking Prospeo configuration..."
+                      : "Set PROSPEO_API_KEY in the server environment and restart the app to enable Prospeo.")
               : "Connect Gmail above before searching. Previously shown emails are tracked per Google account."}
           </p>
 
@@ -1197,8 +1432,8 @@ export default function Home() {
                 ? "No new email addresses were found. Previously shown emails are filtered out."
                 : "No matching email addresses were found for this search."}</span>
               {!hunterExhausted && (
-                <button className="refresh-search-button" type="button" onClick={refreshHunterSearch} disabled={hunterSearching}>
-                  {hunterSearching ? "Searching..." : "Find next batch (up to 20)"}
+                <button className="refresh-search-button" type="button" onClick={refreshHunterSearch} disabled={hunterSearching || (emailSearchProvider === "prospeo" && prospeoWaitSeconds > 0)}>
+                  {hunterSearching ? "Searching..." : `Find next batch (up to ${providerBatchSize})`}
                 </button>
               )}
             </div>
@@ -1223,12 +1458,14 @@ export default function Home() {
                   className="refresh-search-button"
                   type="button"
                   onClick={refreshHunterSearch}
-                  disabled={hunterSearching || (hunterResultsSearchKey === getHunterSearchKey() && hunterExhausted)}
+                  disabled={hunterSearching || (emailSearchProvider === "prospeo" && prospeoWaitSeconds > 0) || (hunterResultsSearchKey === getHunterSearchKey() && hunterExhausted)}
                 >
-                  {hunterSearching
+                  {prospeoWaitSeconds > 0 && emailSearchProvider === "prospeo"
+                    ? `Prospeo ready in ${formatWaitDuration(prospeoWaitSeconds)}`
+                    : hunterSearching
                     ? "Searching..."
                     : hunterResultsSearchKey === getHunterSearchKey()
-                      ? hunterExcludePreviouslyShown ? "Find next 20 new" : "Find next 20"
+                      ? hunterExcludePreviouslyShown ? `Find next ${providerBatchSize} new` : `Find next ${providerBatchSize}`
                       : "Search current filters"}
                 </button>
               </div>
