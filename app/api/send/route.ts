@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { gmail_v1 } from "googleapis/build/src/apis/gmail";
 import { getAttachmentMimeType, MAX_ATTACHMENT_BYTES } from "@/lib/attachments";
 import { createOAuthClient } from "@/lib/google";
+import { encodeMimeHeader } from "@/lib/mime-headers";
 import {
   getOutreachContactsUrl,
   getOutreachContactsTableUrl,
@@ -283,7 +284,7 @@ export async function POST(request: NextRequest) {
     for (const recipient of recipients) {
       const headers = [
         `To: ${recipient}`,
-        `Subject: ${subject.trim()}`,
+        `Subject: ${encodeMimeHeader(subject)}`,
         "MIME-Version: 1.0",
       ];
       let message: string;

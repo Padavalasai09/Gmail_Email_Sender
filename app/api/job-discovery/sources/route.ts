@@ -98,6 +98,13 @@ export async function POST(request: NextRequest) {
   if (!/^[a-zA-Z0-9_-]{1,120}$/.test(boardKey)) {
     return NextResponse.json({ error: "The ATS board identifier may contain only letters, numbers, hyphens, and underscores." }, { status: 400 });
   }
+  if (connector === "amazon" && boardKey.toLowerCase() !== "india") {
+    return NextResponse.json({ error: "The Amazon Jobs connector currently supports the India feed only." }, { status: 400 });
+  }
+  if (connector === "phonepe" && boardKey.toLowerCase() !== "phonepe") {
+    return NextResponse.json({ error: "The PhonePe Careers connector uses the official PhonePe job feed." }, { status: 400 });
+  }
+  const storedBoardKey = connector === "amazon" || connector === "phonepe" ? boardKey.toLowerCase() : boardKey;
 
   const companyUrl = new URL(`${supabase.url}/rest/v1/job_discovery_companies`);
   companyUrl.searchParams.set("on_conflict", "user_email,domain");
@@ -138,7 +145,7 @@ export async function POST(request: NextRequest) {
       user_email: account.email,
       company_id: companyRows[0].id,
       connector,
-      board_key: boardKey,
+      board_key: storedBoardKey,
       active: true,
     }),
     cache: "no-store",

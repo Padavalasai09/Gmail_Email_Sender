@@ -156,6 +156,35 @@ export async function POST(request: NextRequest) {
     return withExtensionCors(NextResponse.json({ error: "The captured job was not found." }, { status: 404 }), request);
   }
   const job = jobRows[0];
+  const role: OutreachRole = job.role === "data-engineer" || job.role === "ai-ml"
+    ? job.role
+    : "sde1";
+  const defaultTemplate = getTemplateForRole(role);
+  const templateUrl = new URL(`${supabase.url}/rest/v1/outreach_email_templates`);
+  templateUrl.searchParams.set("user_email", `eq.${accountEmail}`);
+  templateUrl.searchParams.set("role", `eq.${role}`);
+  templateUrl.searchParams.set("select", "subject,body");
+  let templateResponse: Response;
+  try {
+    templateResponse = await fetch(templateUrl, {
+      headers: getSupabaseHeaders(supabase),
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    return withExtensionCors(NextResponse.json({ error: "Could not load the saved outreach template." }, { status: 502 }), request);
+  }
+  if (!templateResponse.ok) {
+    console.error("[outreach-templates] prepare_load_failed", { status: templateResponse.status });
+    return withExtensionCors(NextResponse.json({ error: "Could not load outreach templates. Run the updated outreach extension SQL migration." }, { status: 502 }), request);
+  }
+  const templateRows: unknown = await templateResponse.json();
+  if (!Array.isArray(templateRows)) {
+    return withExtensionCors(NextResponse.json({ error: "Template storage returned an unexpected response." }, { status: 502 }), request);
+  }
+  const savedTemplate = isRecord(templateRows[0]) ? templateRows[0] : null;
+  const templateSubject = typeof savedTemplate?.subject === "string" ? savedTemplate.subject : defaultTemplate.subjects[0];
+  const templateBody = typeof savedTemplate?.body === "string" ? savedTemplate.body : defaultTemplate.body;
   let domain = typeof job.company_domain === "string" ? job.company_domain.trim() : "";
   const company = typeof job.company === "string" ? job.company : "";
   let hunterKeyId = getHunterCredential()?.keyId || "jawahar";
@@ -195,9 +224,6 @@ export async function POST(request: NextRequest) {
   }
   const title = typeof job.title === "string" ? job.title : "";
   const description = typeof job.description === "string" ? job.description : "";
-  const role: OutreachRole = job.role === "data-engineer" || job.role === "ai-ml"
-    ? job.role
-    : "sde1";
   const origin = new URL(request.url).origin;
   const providers = [
     { name: "hunter", path: "/api/hunter/search", body: (jobTitles: string[]) => ({ domain, jobTitles, verificationStatus: "", hunterKeyId, excludePreviouslyShown: true }) },
@@ -371,9 +397,7 @@ export async function POST(request: NextRequest) {
     if (Array.isArray(resumeRows) && isRecord(resumeRows[0])) resume = resumeRows[0];
   }
 
-  const template = getTemplateForRole(role);
   const roleLabel = role === "data-engineer" ? "Data Engineer" : role === "ai-ml" ? "AI/ML Engineer" : "SDE-1";
-  const subject = template.subjects[0];
   const jobCompany = typeof job.company === "string" ? job.company : "your organization";
   const shareableJobUrl = getShareableJobUrl(job.job_url, job.portal);
   const externalJobId = typeof job.external_job_id === "string" ? job.external_job_id.trim() : "";
@@ -384,11 +408,13 @@ export async function POST(request: NextRequest) {
     job_id: externalJobId || "Not provided",
     job_url: shareableJobUrl || "Not provided",
   };
-  const usesJobDetailTemplate = template.body.includes("{{job_title}}");
-  let draft = template.body.replace(
-    /\{\{(company_name|job_title|job_id|job_url)\}\}/g,
+  const replaceTemplateTags = (value: string) => value.replace(
+    /\{\{\s*(company_name|job_title|job_id|job_url)\s*\}\}/g,
     (_match, field: string) => jobDetailsValues[field] ?? "",
   );
+  const subject = replaceTemplateTags(templateSubject);
+  const usesJobDetailTemplate = /\{\{\s*job_title\s*\}\}/.test(templateBody);
+  let draft = replaceTemplateTags(templateBody);
   if (!usesJobDetailTemplate) {
     const postingDetails = [
       shareableJobUrl ? `Job posting: ${shareableJobUrl}` : "",

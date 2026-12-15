@@ -52,14 +52,14 @@ async function fetchAdzuna(): Promise<NormalizedJobPosting[]> {
   if (!appId || !appKey) throw new Error("Set ADZUNA_APP_ID and ADZUNA_APP_KEY on the server.");
 
   const postings: NormalizedJobPosting[] = [];
-  for (const keywords of ["software engineer fresher", "data engineer junior"]) {
+  for (const keywords of ["software engineer fresher", "data engineer junior", "AI machine learning engineer"]) {
     const url = new URL("https://api.adzuna.com/v1/api/jobs/in/search/1");
     url.searchParams.set("app_id", appId);
     url.searchParams.set("app_key", appKey);
     url.searchParams.set("results_per_page", "50");
     url.searchParams.set("what", keywords);
     url.searchParams.set("where", "India");
-    url.searchParams.set("max_days_old", "1");
+    url.searchParams.set("max_days_old", "7");
     url.searchParams.set("sort_by", "date");
     url.searchParams.set("content-type", "application/json");
     const payload: unknown = await fetchJson(url, { headers: { Accept: "application/json" } });
@@ -92,7 +92,11 @@ async function fetchJooble(): Promise<NormalizedJobPosting[]> {
   if (!apiKey) throw new Error("Set JOOBLE_API_KEY on the server.");
 
   const postings: NormalizedJobPosting[] = [];
-  for (const keywords of ["software engineer fresher entry level", "junior data engineer 0-2 years"]) {
+  for (const keywords of [
+    "software engineer fresher entry level",
+    "junior data engineer 0-2 years",
+    "AI machine learning engineer",
+  ]) {
     const payload: unknown = await fetchJson(
       new URL(`https://jooble.org/api/${encodeURIComponent(apiKey)}`),
       {
@@ -127,12 +131,16 @@ async function fetchJSearch(): Promise<NormalizedJobPosting[]> {
   const apiHost = "jsearch.p.rapidapi.com";
 
   const postings: NormalizedJobPosting[] = [];
-  for (const query of ["Software Development Engineer fresher 0-2 years India", "Junior Data Engineer 0-2 years India"]) {
+  for (const query of [
+    "Software Development Engineer fresher 0-2 years India",
+    "Junior Data Engineer 0-2 years India",
+    "AI Machine Learning Engineer India",
+  ]) {
     const url = new URL(`https://${apiHost}/search`);
     url.searchParams.set("query", query);
     url.searchParams.set("page", "1");
     url.searchParams.set("num_pages", "1");
-    url.searchParams.set("date_posted", "today");
+    url.searchParams.set("date_posted", "week");
     url.searchParams.set("country", "IN");
     url.searchParams.set("language", "en");
     const payload: unknown = await fetchJson(url, {

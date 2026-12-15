@@ -74,7 +74,7 @@ LinkedIn: https://www.linkedin.com/in/padavala-sai/`,
     role: "ai-ml",
     label: "AI/ML Engineer - 1.5+ years",
     subjects: [
-      "Referral Request – AI/ML Engineer Opportunities | Immediate Joiner",
+      "Referral Request - AI/ML Engineer Opportunities | Immediate Joiner",
       "Application for AI/ML Engineer Opportunities",
       "AI/ML Engineer | 1.5+ Years of Experience",
     ],
@@ -168,7 +168,17 @@ Software Engineer
 Phone: 8519960659
 LinkedIn: https://www.linkedin.com/in/padavala-sai/`,
   },
-  EXTENSION_MESSAGE_TEMPLATES[2],
+  {
+    id: "ai-ml",
+    role: "ai-ml",
+    label: "AI/ML Engineer - 1.5+ years",
+    subjects: [
+      "Referral Request – AI/ML Engineer Opportunities | Immediate Joiner",
+      "Application for AI/ML Engineer Opportunities",
+      "AI/ML Engineer | 1.5+ Years of Experience",
+    ],
+    body: EXTENSION_MESSAGE_TEMPLATES[2].body,
+  },
 ] as const satisfies readonly {
   id: string;
   role: OutreachRole;

@@ -39,7 +39,8 @@ type DiscoveredJob = {
   source_platform: string;
   original_url: string;
   application_url: string;
-  job_category: DiscoveredJobCategory;
+  applied_at: string | null;
+  job_category: DiscoveredJobCategory | null;
   resume_recommendation: string;
   match_score: number;
   matching_skills: string[];
@@ -64,11 +65,27 @@ const DATE_FILTERS: { id: DateFilter; label: string; hours: number }[] = [
   { id: "7d", label: "Last 7 days", hours: 168 },
   { id: "30d", label: "Last 30 days", hours: 720 },
 ];
+const SOURCE_PRESETS: {
+  companyName: string;
+  companyDomain: string;
+  category: JobCompanyCategory;
+  connector: JobDiscoveryConnector;
+  boardKey: string;
+}[] = [
+  { companyName: "Amazon", companyDomain: "amazon.com", category: "product", connector: "amazon", boardKey: "india" },
+  { companyName: "PhonePe", companyDomain: "phonepe.com", category: "fintech", connector: "phonepe", boardKey: "phonepe" },
+  { companyName: "Paytm", companyDomain: "paytm.com", category: "fintech", connector: "lever", boardKey: "paytm" },
+];
+const CAREER_PAGES = [
+  { company: "Oracle", url: "https://careers.oracle.com/en/sites/jobsearch/jobs" },
+  { company: "Flipkart", url: "https://flipkart.turbohire.co/careerpage/4d757ba0-3d57-448a-b82c-238ed87ac90f" },
+];
 
 function isWithinRange(date: string | null, hours: number) {
   if (!date) return false;
   const timestamp = new Date(date).getTime();
-  return Number.isFinite(timestamp) && timestamp >= Date.now() - hours * 60 * 60 * 1000;
+  const now = Date.now();
+  return Number.isFinite(timestamp) && timestamp >= now - hours * 60 * 60 * 1000 && timestamp <= now;
 }
 
 function timeSince(date: string | null) {
@@ -116,14 +133,16 @@ export default function JobDiscoveryPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [syncResult, setSyncResult] = useState<SyncResult | null>(null);
-  const [dateFilter, setDateFilter] = useState<DateFilter>("24h");
+  const [dateFilter, setDateFilter] = useState<DateFilter>("7d");
   const [selectedLocations, setSelectedLocations] = useState<string[]>(["Hyderabad", "Bengaluru", "Chennai", "Remote - India"]);
   const [companyCategoryFilter, setCompanyCategoryFilter] = useState<JobCompanyCategory | "all">("all");
   const [roleFilter, setRoleFilter] = useState<DiscoveredJobCategory | "all">("all");
-  const [includeUnknownDates, setIncludeUnknownDates] = useState(true);
+  const [includeUnknownDates, setIncludeUnknownDates] = useState(false);
   const [includeUnspecifiedExperience, setIncludeUnspecifiedExperience] = useState(true);
   const [includeOverTwoYears, setIncludeOverTwoYears] = useState(false);
+  const [showAppliedJobs, setShowAppliedJobs] = useState(false);
   const [outreachJobId, setOutreachJobId] = useState("");
+  const [updatingAppliedJobId, setUpdatingAppliedJobId] = useState("");
   const autoSyncStarted = useRef(false);
   const [form, setForm] = useState({
     companyName: "",
@@ -195,32 +214,34 @@ export default function JobDiscoveryPage() {
   }, [loading, sources.length, providers, syncSources]);
 
   const selectedDateFilter = DATE_FILTERS.find((item) => item.id === dateFilter) || DATE_FILTERS[0];
-  const recentJobs = jobs.filter((job) => isWithinRange(job.posted_at, 24));
   const jobsWithinDate = jobs.filter((job) =>
     isWithinRange(job.posted_at, selectedDateFilter.hours) || (!job.posted_at && includeUnknownDates),
   );
   const filteredJobs = useMemo(() => jobsWithinDate
+    .filter((job) => showAppliedJobs || !job.applied_at)
     .filter((job) => includeOverTwoYears || job.experience_status !== "over-two-years")
     .filter((job) => includeUnspecifiedExperience || job.experience_status !== "unspecified")
-    .filter((job) => roleFilter === "all" || job.job_category === roleFilter)
+    .filter((job) => roleFilter === "all"
+      || (roleFilter === "other" ? !job.job_category || job.job_category === "other" : job.job_category === roleFilter))
     .filter((job) => companyCategoryFilter === "all" || job.company_category === companyCategoryFilter)
     .filter((job) => matchesLocation(job, selectedLocations))
     .sort((left, right) => right.match_score - left.match_score
       || (right.posted_at ? new Date(right.posted_at).getTime() : 0) - (left.posted_at ? new Date(left.posted_at).getTime() : 0)),
-  [jobsWithinDate, includeOverTwoYears, includeUnspecifiedExperience, roleFilter, companyCategoryFilter, selectedLocations]);
+  [jobsWithinDate, showAppliedJobs, includeOverTwoYears, includeUnspecifiedExperience, roleFilter, companyCategoryFilter, selectedLocations]);
 
   const summary = [
     { label: "Open jobs", value: jobs.length },
-    { label: "Posted in 24 hours", value: recentJobs.length },
+    { label: "Applied", value: jobs.filter((job) => Boolean(job.applied_at)).length },
+    { label: "Posted in 7 days", value: jobs.filter((job) => isWithinRange(job.posted_at, 168)).length },
     { label: "Fresher / entry-level", value: jobs.filter((job) => job.experience_min === 0).length },
     { label: "SDE-1", value: jobs.filter((job) => job.job_category === "sde1").length },
     { label: "Data Engineer", value: jobs.filter((job) => job.job_category === "data-engineer").length },
+    { label: "AI / ML", value: jobs.filter((job) => job.job_category === "ai-ml").length },
     { label: "Product-based", value: jobs.filter((job) => job.company_category === "product").length },
     { label: "High match (70%+)", value: jobs.filter((job) => job.match_score >= 70).length },
   ];
 
-  async function addSource(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function saveSource(sourceForm: typeof form) {
     setSavingSource(true);
     setSourceError("");
     setNotice("");
@@ -228,12 +249,11 @@ export default function JobDiscoveryPage() {
       const response = await fetch("/api/job-discovery/sources", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(form),
+        body: JSON.stringify(sourceForm),
       });
       const data: { error?: string; source?: JobDiscoverySource } = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not save this source.");
       if (!data.source) throw new Error("The source was saved but could not be loaded.");
-      setForm((current) => ({ ...current, boardKey: "" }));
       setNotice("Company board saved. Starting a sync now.");
       autoSyncStarted.current = true;
       await loadData(false);
@@ -247,6 +267,11 @@ export default function JobDiscoveryPage() {
     } finally {
       setSavingSource(false);
     }
+  }
+
+  async function addSource(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await saveSource(form);
   }
 
   async function removeSource(id: string) {
@@ -276,19 +301,66 @@ export default function JobDiscoveryPage() {
     }
   }
 
+  async function setApplied(job: DiscoveredJob, applied: boolean) {
+    setUpdatingAppliedJobId(job.id);
+    setError("");
+    try {
+      const response = await fetch(`/api/job-discovery/${encodeURIComponent(job.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ applied }),
+      });
+      const data: { error?: string; applied_at?: string | null } = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not update applied status.");
+      setJobs((current) => current.map((item) =>
+        item.id === job.id ? { ...item, applied_at: data.applied_at || null } : item,
+      ));
+      setNotice(applied ? "Job marked as applied." : "Applied status removed.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not update applied status.");
+    } finally {
+      setUpdatingAppliedJobId("");
+    }
+  }
+
   function toggleLocation(location: string) {
     setSelectedLocations((current) =>
       current.includes(location) ? current.filter((value) => value !== location) : [...current, location],
     );
   }
 
-  const resumeRole: Record<DiscoveredJobCategory, OutreachRole> = {
+  const resumeRole: Partial<Record<DiscoveredJobCategory, OutreachRole>> = {
     sde1: "sde1",
     "data-engineer": "data-engineer",
+    "ai-ml": "ai-ml",
   };
 
   if (loading) {
-    return <main className="app-shell"><div className="workspace"><p className="loading-label">Loading Job Discovery Hub...</p></div></main>;
+    return (
+      <main className="app-shell">
+        <div className="background-glow background-glow-one" aria-hidden="true" />
+        <div className="workspace discovery-loading" role="status" aria-live="polite">
+          <div className="discovery-loading-heading">
+            <span className="discovery-loading-orbit" aria-hidden="true"><span /></span>
+            <div><p className="eyebrow">JOB DISCOVERY HUB</p><h1>Finding your next opportunity</h1><p>Loading your saved sources and recent listings...</p></div>
+          </div>
+          <div className="discovery-loading-stats" aria-hidden="true">
+            {Array.from({ length: 4 }, (_, index) => <div className="discovery-skeleton discovery-skeleton-stat" key={index} />)}
+          </div>
+          <div className="discovery-loading-cards" aria-hidden="true">
+            {Array.from({ length: 3 }, (_, index) => (
+              <article className="discovery-skeleton-card" key={index}>
+                <div className="discovery-skeleton discovery-skeleton-short" />
+                <div className="discovery-skeleton discovery-skeleton-title" />
+                <div className="discovery-skeleton discovery-skeleton-line" />
+                <div className="discovery-skeleton discovery-skeleton-line discovery-skeleton-line-short" />
+                <div className="discovery-skeleton discovery-skeleton-action" />
+              </article>
+            ))}
+          </div>
+        </div>
+      </main>
+    );
   }
 
   return (
@@ -307,9 +379,9 @@ export default function JobDiscoveryPage() {
         <section className="feature-hero">
           <p className="eyebrow"><span className="eyebrow-mark" /> CENTRALIZED JOB DISCOVERY</p>
           <h1>Find the right role,<br /><span>then reach the right team.</span></h1>
-          <p>Discover active entry-level SDE and Data Engineering roles from public ATS boards. Original posting dates stay unknown when a source does not provide them.</p>
+          <p>Discover all available postings from configured public ATS boards and search providers, then filter SDE, Data Engineering, and AI/ML roles. Original posting dates stay unknown when a source does not provide them.</p>
           <div className="manual-source-note">
-            Connect Adzuna, Jooble, JSearch, or public Remote OK alongside Greenhouse, Lever, Ashby, and SmartRecruiters company boards. It does not scrape LinkedIn, Naukri, Indeed, Wellfound, or Foundit, or bypass portal restrictions.
+            Connect Adzuna, Jooble, JSearch, or public Remote OK alongside Greenhouse, Lever, Ashby, SmartRecruiters, and the Amazon Jobs India feed. It does not scrape LinkedIn, Naukri, Indeed, Wellfound, or Foundit, or bypass portal restrictions.
           </div>
         </section>
 
@@ -330,6 +402,22 @@ export default function JobDiscoveryPage() {
             <div className="feature-heading">
               <div><p className="eyebrow">PUBLIC JOB BOARDS</p><h2>Configure a company source</h2></div>
               <span className="feature-count">{sources.length} active</span>
+            </div>
+            <div className="discovery-source-presets">
+              <div><strong>Quick-add verified feeds</strong><span>Saved privately and synced immediately</span></div>
+              <div className="discovery-source-preset-buttons">
+                {SOURCE_PRESETS.map((preset) => (
+                  <button
+                    className="add-lead-button"
+                    type="button"
+                    key={preset.companyName}
+                    disabled={savingSource || syncing}
+                    onClick={() => void saveSource(preset)}
+                  >
+                    {savingSource ? "Adding..." : `Add ${preset.companyName}`}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="discovery-form-grid">
               <label className="form-field">
@@ -353,13 +441,23 @@ export default function JobDiscoveryPage() {
                 </select>
               </label>
               <label className="form-field discovery-board-key">
-                <span className="field-heading"><span>{JOB_DISCOVERY_CONNECTORS.find((item) => item.id === form.connector)?.keyLabel}</span><span className="field-caption">Public board identifier</span></span>
-                <input value={form.boardKey} onChange={(event) => setForm((current) => ({ ...current, boardKey: event.target.value }))} placeholder="Company ATS board ID" required />
+                <span className="field-heading">
+                  <span>{JOB_DISCOVERY_CONNECTORS.find((item) => item.id === form.connector)?.keyLabel}</span>
+                  <span className="field-caption">{form.connector === "amazon" ? "India feed only" : "Public board identifier"}</span>
+                </span>
+                <input value={form.boardKey} onChange={(event) => setForm((current) => ({ ...current, boardKey: event.target.value }))} placeholder={form.connector === "amazon" ? "india" : "Company ATS board ID"} required />
               </label>
             </div>
             {sourceError && <p className="reply-global-error" role="alert">{sourceError}</p>}
             <button className="primary-button" type="submit" disabled={savingSource || syncing}>{savingSource ? "Saving source..." : "Add company board"}</button>
-            <p className="field-help">Add a public board identifier from the company career site's ATS URL. Sources and company categories are private to your connected account.</p>
+            <p className="field-help">
+              {form.connector === "amazon"
+                ? "The Amazon Jobs connector currently syncs its public India feed."
+                : form.connector === "phonepe"
+                  ? "PhonePe's public feed does not provide original posting dates; these remain unknown and must be included in the date filters."
+                  : "Add a public board identifier from the company career site's ATS URL."}
+              {" "}Sources and company categories are private to your connected account.
+            </p>
           </form>
 
           <section className="feature-card" aria-label="Configured company sources">
@@ -381,6 +479,7 @@ export default function JobDiscoveryPage() {
                     </div>
                     <span>{JOB_DISCOVERY_CONNECTORS.find((item) => item.id === source.connector)?.label} · {source.company?.category ? JOB_COMPANY_CATEGORIES.find((item) => item.id === source.company?.category)?.label : "Uncategorized"}</span>
                     <small>{source.company?.domain} · Last checked {source.last_synced_at ? new Date(source.last_synced_at).toLocaleString() : "not yet"}</small>
+                    {source.connector === "phonepe" && <small>PhonePe does not supply original posting dates. Enable “Include unknown posting dates” to see these openings.</small>}
                   </article>
                 ))}
               </div>
@@ -396,6 +495,19 @@ export default function JobDiscoveryPage() {
                     </span>
                   </div>
                   <small>{provider.note || (provider.configured ? "Credentials are configured on the server." : "Add the provider credentials to server environment variables.")}</small>
+                </article>
+              ))}
+            </div>
+            <div className="discovery-career-directory">
+              <strong>Other requested career pages</strong>
+              <span>These companies do not currently expose a verified public feed in this app. Open their official pages or provide a documented public API/ATS board ID to enable automatic sync.</span>
+              {CAREER_PAGES.map((page) => (
+                <article className="job-entry" key={page.company}>
+                  <div className="job-entry-top">
+                    <strong>{page.company}</strong>
+                    <a href={page.url} target="_blank" rel="noreferrer">Open careers</a>
+                  </div>
+                  <small>Career page link · feed not connected</small>
                 </article>
               ))}
             </div>
@@ -422,9 +534,11 @@ export default function JobDiscoveryPage() {
             <label className="form-field">
               <span className="field-heading"><span>Job category</span></span>
               <select value={roleFilter} onChange={(event) => setRoleFilter(event.target.value as DiscoveredJobCategory | "all")}>
-                <option value="all">SDE and Data Engineering</option>
+                <option value="all">All jobs</option>
                 <option value="sde1">SDE / Software Engineer</option>
                 <option value="data-engineer">Data Engineer</option>
+                <option value="ai-ml">AI / ML</option>
+                <option value="other">Other roles</option>
               </select>
             </label>
             <label className="form-field">
@@ -448,7 +562,8 @@ export default function JobDiscoveryPage() {
           </div>
           <div className="discovery-locations">
             <div className="discovery-location-options">
-              <label><input type="checkbox" checked={includeUnknownDates} onChange={(event) => setIncludeUnknownDates(event.target.checked)} /> Include unknown posting dates (shown as unknown)</label>
+              <label><input type="checkbox" checked={showAppliedJobs} onChange={(event) => setShowAppliedJobs(event.target.checked)} /> Show applied jobs</label>
+              <label><input type="checkbox" checked={includeUnknownDates} onChange={(event) => setIncludeUnknownDates(event.target.checked)} /> Include unknown posting dates (PhonePe listings are included)</label>
               <label><input type="checkbox" checked={includeUnspecifiedExperience} onChange={(event) => setIncludeUnspecifiedExperience(event.target.checked)} /> Include experience not specified</label>
               <label><input type="checkbox" checked={includeOverTwoYears} onChange={(event) => setIncludeOverTwoYears(event.target.checked)} /> Include jobs explicitly requiring over 2 years</label>
             </div>
@@ -461,7 +576,7 @@ export default function JobDiscoveryPage() {
             <span className="feature-count">Sorted by skill match</span>
           </div>
           <p className="field-help">
-            Match scores compare descriptions with the role skill profiles from your requirements. Confirm the skills against your uploaded resumes; the private resume files themselves are not parsed. Your saved role resume is attached during outreach.
+            SDE and Data Engineering match scores use configured skill lists, not the contents of your private resume files. AI/ML and other roles are shown without a score; outreach is available only when a matching role resume is configured.
           </p>
           {filteredJobs.length === 0 ? (
             <div className="jobs-empty">
@@ -471,20 +586,35 @@ export default function JobDiscoveryPage() {
           ) : (
             <div className="job-list discovery-job-list">
               {filteredJobs.map((job) => {
-                const resumeRoleId = resumeRole[job.job_category];
+                const jobCategory = job.job_category || "other";
+                const resumeRoleId = resumeRole[jobCategory];
                 const resume = resumes.find((item) => item.role === resumeRoleId);
                 const newlyDiscovered = isWithinRange(job.first_discovered_at, 24);
                 const companyCategory = JOB_COMPANY_CATEGORIES.find((item) => item.id === job.company_category)?.label || "Unclassified";
-                const sourceLabel = providers.find((provider) => provider.id === job.source_platform)?.label || job.source_platform;
+                const sourceLabel = providers.find((provider) => provider.id === job.source_platform)?.label
+                  || JOB_DISCOVERY_CONNECTORS.find((connector) => connector.id === job.source_platform)?.label
+                  || job.source_platform;
+                const skillProfile = RESUME_SKILL_PROFILES[jobCategory];
+                const categoryLabel = jobCategory === "sde1"
+                  ? "SDE / Software"
+                  : jobCategory === "data-engineer"
+                    ? "Data Engineering"
+                    : jobCategory === "ai-ml"
+                      ? "AI / ML"
+                      : "Other role";
+                const canStartOutreach = Boolean(resumeRoleId && resume);
                 return (
                   <article className="job-entry discovery-job" key={job.id}>
                     <div className="job-entry-top">
                       <div className="discovery-badges">
-                        <span className={`role-pill ${job.job_category}`}>{job.job_category === "sde1" ? "SDE / Software" : "Data Engineering"}</span>
+                        <span className={`role-pill ${jobCategory}`}>{categoryLabel}</span>
                         {newlyDiscovered && <span className="discovery-new-badge">Newly discovered</span>}
                         {!job.posted_at && <span className="discovery-unknown-badge">Posting date unknown</span>}
+                        {job.applied_at && <span className="discovery-applied-badge">Applied</span>}
                       </div>
-                      <strong className="discovery-score">{job.match_score}% match</strong>
+                      <strong className="discovery-score">
+                        {skillProfile.skills.length > 0 ? `${job.match_score}% match` : "Match unavailable"}
+                      </strong>
                     </div>
                     <h3>{job.title}</h3>
                     <p className="job-company">{job.company_name} · {companyCategory}</p>
@@ -499,10 +629,10 @@ export default function JobDiscoveryPage() {
                     {job.employment_type && <p className="field-help">Employment: {job.employment_type}</p>}
                     <p className="field-help">Source: {sourceLabel} · First discovered {new Date(job.first_discovered_at).toLocaleString()}</p>
                     <div className="discovery-skills">
-                      <div><strong>Matching skills</strong><span>{job.matching_skills.length ? job.matching_skills.join(", ") : "No configured skills found in description."}</span></div>
-                      <div><strong>Skills not found</strong><span>{job.missing_skills.join(", ") || "All listed profile skills found."}</span></div>
+                      <div><strong>Matching skills</strong><span>{skillProfile.skills.length === 0 ? "No role skill profile configured." : job.matching_skills.length ? job.matching_skills.join(", ") : "No configured skills found in description."}</span></div>
+                      <div><strong>Skills not found</strong><span>{skillProfile.skills.length === 0 ? "Not scored." : job.missing_skills.join(", ") || "All listed profile skills found."}</span></div>
                     </div>
-                    <p className="field-help">Recommended resume: {job.resume_recommendation || "No role profile"}</p>
+                    <p className="field-help">Recommended resume: {job.resume_recommendation || "No role-specific resume"}</p>
                     <details className="job-post-text">
                       <summary>View job description</summary>
                       <p>{job.description || "No description provided by the source."}</p>
@@ -511,15 +641,27 @@ export default function JobDiscoveryPage() {
                       <a className="add-lead-button" href={job.original_url} target="_blank" rel="noreferrer">Original posting</a>
                       <a className="add-lead-button" href={job.application_url} target="_blank" rel="noreferrer">Apply</a>
                       <button
+                        className="add-lead-button"
+                        type="button"
+                        disabled={updatingAppliedJobId === job.id}
+                        onClick={() => void setApplied(job, !job.applied_at)}
+                      >
+                        {updatingAppliedJobId === job.id ? "Updating..." : job.applied_at ? "Undo applied" : "Mark applied"}
+                      </button>
+                      <button
                         className="primary-button"
                         type="button"
-                        disabled={!resume || outreachJobId === job.id}
-                        title={!resume ? "Upload the matching role resume before starting outreach." : undefined}
+                        disabled={!canStartOutreach || outreachJobId === job.id}
+                        title={!resumeRoleId
+                          ? "This posting does not match an available role-specific resume."
+                          : !resume ? "Upload the matching role resume before starting outreach." : undefined}
                         onClick={() => void startOutreach(job)}
                       >
                         {outreachJobId === job.id ? "Preparing..." : "Find referral contacts"}
                       </button>
-                      {!resume && <span className="field-help">Upload the {RESUME_SKILL_PROFILES[job.job_category].label} to start outreach.</span>}
+                      {!resumeRoleId
+                        ? <span className="field-help">No matching resume type is assigned to this job category.</span>
+                        : !resume && <span className="field-help">Upload the {skillProfile.label} to start outreach.</span>}
                     </div>
                   </article>
                 );

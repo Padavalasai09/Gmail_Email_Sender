@@ -1,4 +1,4 @@
-export type JobDiscoveryConnector = "greenhouse" | "lever" | "ashby" | "smartrecruiters";
+export type JobDiscoveryConnector = "greenhouse" | "lever" | "ashby" | "smartrecruiters" | "amazon" | "phonepe";
 export type JobSearchProvider = "adzuna" | "jooble" | "jsearch" | "remoteok";
 export type JobSourcePlatform = JobDiscoveryConnector | JobSearchProvider;
 export type JobCompanyCategory =
@@ -9,7 +9,7 @@ export type JobCompanyCategory =
   | "cloud-ai"
   | "startup"
   | "other";
-export type DiscoveredJobCategory = "sde1" | "data-engineer";
+export type DiscoveredJobCategory = "sde1" | "data-engineer" | "ai-ml" | "other";
 export type ExperienceStatus = "within-range" | "over-two-years" | "unspecified";
 
 export type JobDiscoveryCompany = {
@@ -80,6 +80,8 @@ export const JOB_DISCOVERY_CONNECTORS: { id: JobDiscoveryConnector; label: strin
   { id: "lever", label: "Lever", keyLabel: "Company site slug" },
   { id: "ashby", label: "Ashby", keyLabel: "Job board name" },
   { id: "smartrecruiters", label: "SmartRecruiters", keyLabel: "Company identifier" },
+  { id: "amazon", label: "Amazon Jobs", keyLabel: "Country feed" },
+  { id: "phonepe", label: "PhonePe Careers", keyLabel: "Company feed" },
 ];
 
 export const RESUME_SKILL_PROFILES: Record<DiscoveredJobCategory, { label: string; skills: string[] }> = {
@@ -97,6 +99,8 @@ export const RESUME_SKILL_PROFILES: Record<DiscoveredJobCategory, { label: strin
       "Kafka", "Snowflake", "dbt", "ETL/ELT", "Data Pipelines",
     ],
   },
+  "ai-ml": { label: "AI/ML Engineer Resume", skills: [] },
+  other: { label: "", skills: [] },
 };
 
 export function isJobCompanyCategory(value: unknown): value is JobCompanyCategory {
@@ -131,6 +135,15 @@ const SDE_TITLE_SIGNALS = [
 const DATA_TITLE_SIGNALS = [
   "data engineer", "etl developer", "big data engineer", "azure data engineer",
   "analytics engineer", "data pipeline engineer",
+];
+const AI_ML_TITLE_SIGNALS = [
+  "machine learning", "ml engineer", "ai/ml", "ai engineer", "artificial intelligence",
+  "deep learning", "computer vision", "nlp engineer", "llm engineer", "genai", "mlops",
+];
+const AI_ML_DESCRIPTION_SIGNALS = [
+  "machine learning", "deep learning", "pytorch", "tensorflow", "large language model",
+  "llm", "computer vision", "natural language processing", "reinforcement learning",
+  "model training", "mlops", "generative ai",
 ];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -167,11 +180,15 @@ function stripHtml(value: string): string {
     .trim();
 }
 
-function categoryFromTitle(title: string): DiscoveredJobCategory | null {
+function categoryFromTitle(title: string, description: string): DiscoveredJobCategory {
   const normalized = title.toLowerCase();
   if (DATA_TITLE_SIGNALS.some((signal) => normalized.includes(signal))) return "data-engineer";
+  if (AI_ML_TITLE_SIGNALS.some((signal) => normalized.includes(signal))) return "ai-ml";
   if (SDE_TITLE_SIGNALS.some((signal) => normalized.includes(signal))) return "sde1";
-  return null;
+  const lowerDescription = description.toLowerCase();
+  const descriptionSignals = AI_ML_DESCRIPTION_SIGNALS.filter((signal) => lowerDescription.includes(signal));
+  if (descriptionSignals.length >= 2) return "ai-ml";
+  return "other";
 }
 
 function parseExperience(text: string): {
@@ -240,6 +257,14 @@ function extractSkills(description: string, role: DiscoveredJobCategory | null):
 function getMatch(role: DiscoveredJobCategory | null, description: string) {
   if (!role) return { resumeRecommendation: "", matchScore: 0, matchingSkills: [], missingSkills: [] };
   const profile = RESUME_SKILL_PROFILES[role];
+  if (profile.skills.length === 0) {
+    return {
+      resumeRecommendation: role === "ai-ml" ? profile.label : "",
+      matchScore: 0,
+      matchingSkills: [],
+      missingSkills: [],
+    };
+  }
   const lower = description.toLowerCase();
   const matchingSkills = profile.skills.filter((skill) => {
     const aliases = SKILL_ALIASES[skill] || [skill.toLowerCase()];
@@ -300,8 +325,7 @@ function normalizePosting(
   if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") return null;
 
   const description = stripHtml(asText(fields.description)).slice(0, 30_000);
-  const role = categoryFromTitle(title);
-  if (!role) return null;
+  const role = categoryFromTitle(title, description);
   const experience = parseExperience(`${title}\n${description}`);
   const jobText = `${title}\n${description}`;
   const location = getLocation(fields.location);
@@ -383,6 +407,40 @@ export async function fetchConnectorPostings(source: JobDiscoverySource): Promis
     const payload: unknown = await response.json();
     if (!isRecord(payload) || !Array.isArray(payload.jobs)) throw new Error("Ashby returned an unexpected job-board response.");
     rawJobs = payload.jobs.filter(isRecord);
+  } else if (source.connector === "phonepe") {
+    const response = await fetch("https://www.phonepe.com/apollo/job-postings/latest.json", {
+      cache: "no-store",
+      signal,
+    });
+    if (!response.ok) throw new Error(`PhonePe Careers returned HTTP ${response.status}.`);
+    const payload: unknown = await response.json();
+    if (!isRecord(payload) || !Array.isArray(payload.results)) {
+      throw new Error("PhonePe Careers returned an unexpected job-feed response.");
+    }
+    rawJobs = payload.results.filter((job): job is Record<string, unknown> =>
+      isRecord(job) && job.status === "PUBLIC" && typeof job.applyUrl === "string" && Boolean(job.applyUrl.trim()),
+    );
+    const totalCount = typeof payload.totalCount === "number" ? payload.totalCount : null;
+    complete = totalCount !== null && payload.results.length >= totalCount;
+  } else if (source.connector === "amazon") {
+    rawJobs = [];
+    complete = false;
+    for (const query of ["software development engineer", "data engineer", "machine learning engineer"]) {
+      const endpoint = new URL("https://www.amazon.jobs/en/search.json");
+      endpoint.searchParams.set("base_query", query);
+      endpoint.searchParams.set("loc_query", "India");
+      endpoint.searchParams.set("result_limit", "100");
+      endpoint.searchParams.set("sort", "recent");
+      const response = await fetch(endpoint, { cache: "no-store", signal: AbortSignal.timeout(20_000) });
+      if (!response.ok) throw new Error(`Amazon Jobs returned HTTP ${response.status}.`);
+      const payload: unknown = await response.json();
+      if (!isRecord(payload) || !Array.isArray(payload.jobs)) {
+        throw new Error("Amazon Jobs returned an unexpected search response.");
+      }
+      rawJobs.push(...payload.jobs.filter((job): job is Record<string, unknown> =>
+        isRecord(job) && ["IN", "IND"].includes(asText(job.country_code).toUpperCase()),
+      ));
+    }
   } else {
     const pageSize = 100;
     for (let offset = 0; offset < 5000; offset += pageSize) {
@@ -402,6 +460,44 @@ export async function fetchConnectorPostings(source: JobDiscoverySource): Promis
   }
 
   const postings = rawJobs.flatMap((raw) => {
+    if (source.connector === "phonepe") {
+      const applyUrl = asText(raw.applyUrl);
+      const updatedAtText = asText(raw.updatedAt);
+      const updatedAtMatch = /^\/Date\((\d+)(?:[+-]\d{4})?\)\/$/.exec(updatedAtText);
+      return [normalizePosting(source.connector, {
+        id: raw.id,
+        title: raw.title,
+        description: raw.description,
+        location: { name: raw.location },
+        postedAt: null,
+        updatedAt: updatedAtMatch ? Number(updatedAtMatch[1]) : raw.updatedAt,
+        employmentType: raw.type,
+        originalUrl: applyUrl,
+        applicationUrl: applyUrl,
+        companyName: "PhonePe",
+        companyDomain: "phonepe.com",
+      })].filter((posting): posting is NormalizedJobPosting => posting !== null);
+    }
+    if (source.connector === "amazon") {
+      const jobPath = asText(raw.job_path);
+      const originalUrl = asText(raw.url) || (jobPath.startsWith("/") ? `https://www.amazon.jobs${jobPath}` : "");
+      return [normalizePosting(source.connector, {
+        id: raw.id,
+        title: raw.title,
+        description: [raw.description, raw.basic_qualifications, raw.preferred_qualifications]
+          .map(asText)
+          .filter(Boolean)
+          .join("\n"),
+        location: { name: raw.normalized_location || raw.location },
+        postedAt: raw.posted_date,
+        updatedAt: raw.updated_time,
+        employmentType: raw.job_schedule_type,
+        originalUrl,
+        applicationUrl: raw.url_next_step || originalUrl,
+        companyName: raw.company_name || "Amazon",
+        companyDomain: "amazon.com",
+      })].filter((posting): posting is NormalizedJobPosting => posting !== null);
+    }
     if (source.connector === "greenhouse") {
       const location = raw.location;
       return [normalizePosting(source.connector, {
@@ -462,5 +558,6 @@ export async function fetchConnectorPostings(source: JobDiscoverySource): Promis
     })].filter((posting): posting is NormalizedJobPosting => posting !== null);
   });
 
-  return { postings, complete };
+  const uniquePostings = Array.from(new Map(postings.map((posting) => [posting.originalUrl, posting])).values());
+  return { postings: uniquePostings, complete };
 }

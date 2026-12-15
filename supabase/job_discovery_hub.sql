@@ -21,6 +21,12 @@ create table if not exists public.job_discovery_sources (
   unique (user_email, connector, board_key)
 );
 
+alter table public.job_discovery_sources
+  drop constraint if exists job_discovery_sources_connector_check;
+alter table public.job_discovery_sources
+  add constraint job_discovery_sources_connector_check
+  check (connector in ('greenhouse', 'lever', 'ashby', 'smartrecruiters', 'amazon', 'phonepe'));
+
 create table if not exists public.job_discovered_postings (
   id uuid primary key default gen_random_uuid(),
   user_email text not null,
@@ -50,7 +56,8 @@ create table if not exists public.job_discovered_postings (
   original_url text not null,
   application_url text not null,
   status text not null default 'open' check (status in ('open', 'closed')),
-  job_category text check (job_category in ('sde1', 'data-engineer')),
+  applied_at timestamptz,
+  job_category text check (job_category in ('sde1', 'data-engineer', 'ai-ml', 'other')),
   resume_recommendation text not null default '',
   match_score integer not null default 0 check (match_score between 0 and 100),
   matching_skills jsonb not null default '[]'::jsonb,
@@ -63,6 +70,12 @@ alter table public.job_discovered_postings alter column source_id drop not null;
 alter table public.job_discovered_postings alter column company_id drop not null;
 alter table public.job_discovered_postings alter column company_domain drop not null;
 alter table public.job_discovered_postings alter column company_category drop not null;
+alter table public.job_discovered_postings add column if not exists applied_at timestamptz;
+alter table public.job_discovered_postings
+  drop constraint if exists job_discovered_postings_job_category_check;
+alter table public.job_discovered_postings
+  add constraint job_discovered_postings_job_category_check
+  check (job_category is null or job_category in ('sde1', 'data-engineer', 'ai-ml', 'other'));
 
 create index if not exists job_discovery_companies_user_idx
   on public.job_discovery_companies (user_email, name);

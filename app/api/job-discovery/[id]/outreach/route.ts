@@ -32,7 +32,16 @@ export async function POST(request: NextRequest, context: { params: { id: string
   if (typeof job.original_url !== "string" || typeof job.company_name !== "string" || typeof job.title !== "string") {
     return NextResponse.json({ error: "This posting is missing the details required for referral outreach." }, { status: 422 });
   }
-  const role = job.job_category === "data-engineer" ? "data-engineer" : "sde1";
+  const role = job.job_category === "data-engineer"
+    ? "data-engineer"
+    : job.job_category === "ai-ml"
+      ? "ai-ml"
+      : job.job_category === "sde1"
+        ? "sde1"
+        : null;
+  if (!role) {
+    return NextResponse.json({ error: "Referral outreach is not configured for this job category." }, { status: 422 });
+  }
   const captureUrl = new URL(`${supabase.url}/rest/v1/outreach_captured_jobs`);
   captureUrl.searchParams.set("on_conflict", "user_email,job_url");
   let captureResponse: Response;
