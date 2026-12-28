@@ -65,3 +65,16 @@ Skill matching currently compares job descriptions against the role-specific ski
 ## Resume library
 
 Open **Resumes** in the workspace. Upload one PDF, DOC, or DOCX resume for SDE-1, Data Engineer, and AI/ML Engineer; replacements update that role's saved resume. The manual Outreach composer shows the resume for its selected role and attaches it by default; you can turn it off or add other files. Files are stored in the private `outreach-resumes` Supabase bucket and are never exposed as public URLs.
+
+## LinkedIn Finder (local sidecar)
+
+The **LinkedIn Finder** tab (`/linkedin-contacts`) connects to the local Python Playwright FastAPI backend located in `backend/` to search LinkedIn People, inspect public `/overlay/contact-info/` modals, export CSV/JSON, and add found emails directly to the shared Outreach recipient list (with automatic `Already contacted` checks against `outreach_contact_history` when Gmail and Supabase are connected).
+
+Run the sidecar locally in a separate terminal (do **not** deploy `backend/` to serverless hosts such as Render/Vercel; it requires a visible Chromium window, persistent local cookies in `backend/linkedin_session/`, and your residential IP):
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe main.py
+```
+
+By default, Next.js proxies `/api/linkedin/*` to `http://127.0.0.1:8000`. Set `LINKEDIN_SCRAPER_URL` in `.env.local` if the local backend runs on a different port.

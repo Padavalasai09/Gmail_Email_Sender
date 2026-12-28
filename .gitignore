@@ -2,3 +2,10 @@
 node_modules/
 .env*.local
 npm-debug.log*
+
+# LinkedIn scraper sidecar runtime data
+backend/.venv/
+backend/linkedin_session/
+backend/data/
+backend/__pycache__/
+backend/*.pyc
