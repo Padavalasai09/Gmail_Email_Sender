@@ -18,8 +18,11 @@ export function getLinkedInScraperBaseUrl(): string {
 
 export function getScraperAuthHeaders(): Record<string, string> {
   const secret = process.env.SCRAPER_API_SECRET?.trim();
-  if (!secret) return {};
-  return { "X-Scraper-Token": secret };
+  const headers: Record<string, string> = {
+    "ngrok-skip-browser-warning": "true",
+  };
+  if (secret) headers["X-Scraper-Token"] = secret;
+  return headers;
 }
 
 export async function proxyJsonToScraper(

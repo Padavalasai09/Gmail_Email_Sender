@@ -1,8 +1,9 @@
-import { proxyJsonToScraper } from "@/lib/linkedin-scraper";
+import { NextResponse } from "next/server";
+import { listFreshJobSources } from "@/lib/fresh-jobs-engine";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  return proxyJsonToScraper("/api/fresh-jobs/sources");
+  return NextResponse.json(listFreshJobSources());
 }

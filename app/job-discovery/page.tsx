@@ -148,7 +148,7 @@ export default function JobDiscoveryHubPage() {
   // Sources & runs
   const [sources, setSources] = useState<SourceInfo[]>([]);
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
-  const [runs, setRuns] = useState<FreshJobRunSummary[]>([]);
+  const [runs, setRuns] = useState<FreshJobRunDetail[]>([]);
 
   // Active / loaded run state
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -176,39 +176,42 @@ export default function JobDiscoveryHubPage() {
   const [recipientSet, setRecipientSet] = useState<Set<string>>(new Set());
   const [addedToOutreachCount, setAddedToOutreachCount] = useState(0);
 
-  const esRef = useRef<EventSource | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const HISTORY_STORAGE_KEY = "jdh_cloud_runs_v1";
 
-  const closeStream = useCallback(() => {
-    if (esRef.current) {
-      esRef.current.close();
-      esRef.current = null;
+  const persistRuns = useCallback((next: FreshJobRunDetail[]) => {
+    const trimmed = next.slice(0, 12);
+    setRuns(trimmed);
+    try {
+      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(trimmed));
+    } catch {
+      try {
+        // Fallback: keep only most recent 3 full runs if quota is tight
+        localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(trimmed.slice(0, 3)));
+      } catch {}
     }
   }, []);
 
   const loadBootstrap = useCallback(async () => {
     try {
-      const [sRes, rRes] = await Promise.all([
-        fetch("/api/fresh-jobs/sources", { cache: "no-store" }),
-        fetch("/api/fresh-jobs/runs", { cache: "no-store" }),
-      ]);
-      if (sRes.status === 503 || rRes.status === 503) {
-        setBackendOffline(true);
-        return;
-      }
-      setBackendOffline(false);
+      const sRes = await fetch("/api/fresh-jobs/sources", { cache: "no-store" });
       if (sRes.ok) {
         const list = (await sRes.json()) as SourceInfo[];
         setSources(list);
         setSelectedSources((prev) => (prev.length > 0 ? prev : list.filter((s) => s.configured).map((s) => s.id)));
-      }
-      if (rRes.ok) {
-        const list = (await rRes.json()) as FreshJobRunSummary[];
-        setRuns(Array.isArray(list) ? list : []);
+        setBackendOffline(false);
       }
     } catch {
-      setBackendOffline(true);
+      // Cloud serverless endpoint always available
     }
+    try {
+      const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as FreshJobRunDetail[];
+        if (Array.isArray(parsed)) setRuns(parsed);
+      }
+    } catch {}
   }, []);
 
   useEffect(() => {
@@ -223,21 +226,12 @@ export default function JobDiscoveryHubPage() {
         if (Array.isArray(parsed)) setVisitedUrls(new Set(parsed));
       }
     } catch {}
-    void fetch("/api/linkedin/posts/visited", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : []))
-      .then((rows: { url?: string }[]) => {
-        if (!Array.isArray(rows)) return;
-        setVisitedUrls((prev) => {
-          const next = new Set(prev);
-          rows.forEach((row) => { if (row?.url) next.add(row.url); });
-          return next;
-        });
-      })
-      .catch(() => {});
 
     void loadBootstrap();
-    return () => closeStream();
-  }, [closeStream, loadBootstrap]);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [loadBootstrap]);
 
   useEffect(() => {
     if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
@@ -252,56 +246,36 @@ export default function JobDiscoveryHubPage() {
       } catch {}
       return next;
     });
-    void fetch("/api/linkedin/posts/visited", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, kind: "apply" }),
-    }).catch(() => {});
   }, []);
 
-  const attachStream = useCallback((runId: string) => {
-    closeStream();
-    const es = new EventSource(`/api/fresh-jobs/stream/${encodeURIComponent(runId)}`);
-    esRef.current = es;
-
-    es.addEventListener("log", (ev) => {
-      try {
-        const entry = JSON.parse((ev as MessageEvent).data) as LogEntry;
-        setLogs((prev) => [...prev, entry]);
-      } catch {}
-    });
-    es.addEventListener("source_stat", (ev) => {
-      try {
-        const stat = JSON.parse((ev as MessageEvent).data) as SourceStat;
-        setSourceStats((prev) => ({ ...prev, [stat.source]: stat }));
-      } catch {}
-    });
-    es.addEventListener("result", (ev) => {
-      try {
-        const item = JSON.parse((ev as MessageEvent).data) as FreshJobResult;
-        setResults((prev) => {
-          if (prev.some((x) => x.job_key === item.job_key)) return prev;
-          return [...prev, item].sort((a, b) => {
-            const am = a.is_matched !== false ? 0 : 1;
-            const bm = b.is_matched !== false ? 0 : 1;
-            if (am !== bm) return am - bm;
-            return b.match_score - a.match_score || a.age_hours - b.age_hours;
-          });
-        });
-      } catch {}
-    });
-    es.addEventListener("done", (ev) => {
-      try {
-        const d = JSON.parse((ev as MessageEvent).data) as Partial<FreshJobRunSummary>;
-        if (d.status) setRunStatus(d.status);
-        if (typeof d.total_fetched === "number") setTotalFetched(d.total_fetched);
-        if (typeof d.within_hours_count === "number") setWithinHoursCount(d.within_hours_count);
-      } catch {}
-      void loadBootstrap();
-      es.close();
-      if (esRef.current === es) esRef.current = null;
-    });
-  }, [closeStream, loadBootstrap]);
+  const downloadRun = useCallback((run: FreshJobRunDetail | null, format: "csv" | "json") => {
+    if (!run) return;
+    const slug = run.role.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 36) || "jobs";
+    let blob: Blob;
+    let filename: string;
+    if (format === "json") {
+      blob = new Blob([JSON.stringify(run, null, 2)], { type: "application/json;charset=utf-8" });
+      filename = `job_discovery_${slug}_${run.hours}h.json`;
+    } else {
+      const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const header = ["Matched", "Filter Reasons", "Title", "Company", "Org Size", "Experience Required", "Score", "Location", "Workplace", "Source", "Age (hrs)", "Salary", "Emails", "Skills", "Apply URL"];
+      const rows = run.results.map((j) => [
+        j.is_matched !== false ? "Yes" : "No",
+        (j.unmatched_reasons || []).join("; "),
+        j.title, j.company, j.org_size, j.experience_required, j.match_score,
+        j.location, j.workplace_type, j.source_label || j.source, j.age_hours,
+        j.salary, (j.emails || []).join("; "), (j.matching_skills || []).join("; "), j.apply_url,
+      ].map(esc).join(","));
+      blob = new Blob(["\ufeff" + [header.map(esc).join(","), ...rows].join("\n")], { type: "text/csv;charset=utf-8" });
+      filename = `job_discovery_${slug}_${run.hours}h.csv`;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
 
   async function handleStart(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -310,11 +284,29 @@ export default function JobDiscoveryHubPage() {
       setNotice({ type: "error", text: "Maximum experience must be greater than or equal to minimum experience." });
       return;
     }
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setIsStarting(true);
+    setRunStatus("running");
     setNotice(null);
     setResults([]);
-    setLogs([]);
-    setSourceStats({});
+    setLogs([{ level: "info", message: `Scanning ${selectedSources.length || sources.length} cloud source(s) live in parallel...`, timestamp: new Date().toISOString() }]);
+    const pendingStats: Record<string, SourceStat> = {};
+    for (const sid of (selectedSources.length ? selectedSources : sources.map((s) => s.id))) {
+      const info = sources.find((s) => s.id === sid);
+      pendingStats[sid] = {
+        source: sid,
+        label: info?.label || sid,
+        status: "running",
+        fetched_count: 0,
+        within_hours_count: 0,
+        matched_count: 0,
+        message: "Scanning...",
+      };
+    }
+    setSourceStats(pendingStats);
     setTotalFetched(0);
     setWithinHoursCount(0);
     setViewMode("matched");
@@ -324,9 +316,10 @@ export default function JobDiscoveryHubPage() {
     setActiveRunHours(hours);
     try {
       const skills = skillsText.split(",").map((s) => s.trim()).filter(Boolean);
-      const res = await fetch("/api/fresh-jobs/start", {
+      const res = await fetch("/api/fresh-jobs/scan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           role: role.trim(),
           min_experience: Number(minExp),
@@ -341,35 +334,46 @@ export default function JobDiscoveryHubPage() {
           skills,
         }),
       });
-      const data = (await res.json()) as FreshJobRunSummary & { detail?: string; error?: string };
+      const data = (await res.json()) as FreshJobRunDetail & { error?: string };
       if (!res.ok || !data.run_id) {
-        throw new Error(data.error || data.detail || "Could not start job discovery scan.");
+        throw new Error(data.error || "Could not complete cloud job scan.");
       }
       setActiveRunId(data.run_id);
-      setRunStatus("running");
-      attachStream(data.run_id);
+      setRunStatus(data.status || "completed");
+      setTotalFetched(data.total_fetched || 0);
+      setWithinHoursCount(data.within_hours_count || 0);
+      setResults(data.results || []);
+      setLogs(data.logs || []);
+      const statMap: Record<string, SourceStat> = {};
+      (data.source_stats || []).forEach((st) => { statMap[st.source] = st; });
+      setSourceStats(statMap);
+      persistRuns([data, ...runs.filter((r) => r.run_id !== data.run_id)]);
       setNotice({
         type: "success",
-        text: `Scanning ${selectedSources.length || sources.length} source(s) for "${role.trim()}" (${minExp}–${maxExp} yrs, past ${hours}h).`,
+        text: `Scanned ${data.total_fetched.toLocaleString()} jobs across ${data.source_stats.length} source(s) — ${data.matched_count} exact match${data.matched_count === 1 ? "" : "es"} found!`,
       });
-      void loadBootstrap();
     } catch (err) {
-      setNotice({ type: "error", text: err instanceof Error ? err.message : "Failed to start scan." });
+      if (err instanceof Error && err.name === "AbortError") {
+        setRunStatus("stopped");
+        setNotice({ type: "error", text: "Scan cancelled." });
+      } else {
+        setRunStatus("error");
+        setNotice({ type: "error", text: err instanceof Error ? err.message : "Failed to complete scan." });
+      }
     } finally {
       setIsStarting(false);
     }
   }
 
   async function handleStop() {
-    if (!activeRunId) return;
-    await fetch(`/api/fresh-jobs/stop/${encodeURIComponent(activeRunId)}`, { method: "POST" });
+    abortRef.current?.abort();
+    setRunStatus("stopped");
+    setIsStarting(false);
   }
 
   async function handleLoadRun(runId: string) {
-    closeStream();
-    const res = await fetch(`/api/fresh-jobs/runs/${encodeURIComponent(runId)}`, { cache: "no-store" });
-    if (!res.ok) return;
-    const d = (await res.json()) as FreshJobRunDetail;
+    const d = runs.find((r) => r.run_id === runId);
+    if (!d) return;
     setActiveRunId(d.run_id);
     setRunStatus(d.status);
     setActiveRunHours(d.hours);
@@ -383,25 +387,19 @@ export default function JobDiscoveryHubPage() {
     const map: Record<string, SourceStat> = {};
     (d.source_stats || []).forEach((s) => { map[s.source] = s; });
     setSourceStats(map);
-    if (d.status === "running") attachStream(d.run_id);
   }
 
   async function handleDeleteRun(runId: string) {
-    const res = await fetch(`/api/fresh-jobs/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
-    if (res.ok) {
-      setRuns((cur) => cur.filter((r) => r.run_id !== runId));
-      if (activeRunId === runId) {
-        setActiveRunId(null);
-        setRunStatus("idle");
-        setResults([]);
-        setLogs([]);
-        setSourceStats({});
-      }
-      setNotice({ type: "success", text: "Deleted run from local history." });
-    } else {
-      const err = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
-      setNotice({ type: "error", text: err.error || err.detail || "Could not delete run." });
+    const next = runs.filter((r) => r.run_id !== runId);
+    persistRuns(next);
+    if (activeRunId === runId) {
+      setActiveRunId(null);
+      setRunStatus("idle");
+      setResults([]);
+      setLogs([]);
+      setSourceStats({});
     }
+    setNotice({ type: "success", text: "Deleted saved scan from history." });
   }
 
   function toggleSource(id: string) {
@@ -784,8 +782,8 @@ export default function JobDiscoveryHubPage() {
                 <span className={`li-status-badge ${runStatus === "completed" ? "completed" : runStatus}`}>{runStatus}</span>
                 {activeRunId && (
                   <>
-                    <a href={`/api/fresh-jobs/runs/${activeRunId}/export?format=csv`} className="jdh-btn-ghost">Export CSV</a>
-                    <a href={`/api/fresh-jobs/runs/${activeRunId}/export?format=json`} className="jdh-btn-ghost">Export JSON</a>
+                    <button type="button" className="jdh-btn-ghost" onClick={() => downloadRun(runs.find((r) => r.run_id === activeRunId) || null, "csv")}>Export CSV</button>
+                    <button type="button" className="jdh-btn-ghost" onClick={() => downloadRun(runs.find((r) => r.run_id === activeRunId) || null, "json")}>Export JSON</button>
                   </>
                 )}
               </div>
@@ -1099,7 +1097,7 @@ export default function JobDiscoveryHubPage() {
         <section className="jdh-card">
           <div className="jdh-card-head" style={{ marginBottom: runs.length ? 14 : 0 }}>
             <div>
-              <p className="jdh-card-eyebrow">Local SQLite Storage</p>
+              <p className="jdh-card-eyebrow">Always-On Browser History</p>
               <h2>Scan History</h2>
             </div>
             <span className="jdh-summary-tag">{runs.length} saved run{runs.length === 1 ? "" : "s"}</span>
@@ -1129,8 +1127,8 @@ export default function JobDiscoveryHubPage() {
                   </div>
                   <div className="jdh-history-actions" onClick={(e) => e.stopPropagation()}>
                     <div className="jdh-preset-group">
-                      <a href={`/api/fresh-jobs/runs/${r.run_id}/export?format=csv`} className="li-export-link">CSV</a>
-                      <a href={`/api/fresh-jobs/runs/${r.run_id}/export?format=json`} className="li-export-link">JSON</a>
+                      <button type="button" className="li-export-link" style={{ border: "none", background: "none", cursor: "pointer" }} onClick={() => downloadRun(r, "csv")}>CSV</button>
+                      <button type="button" className="li-export-link" style={{ border: "none", background: "none", cursor: "pointer" }} onClick={() => downloadRun(r, "json")}>JSON</button>
                     </div>
                     <button type="button" className="li-delete-btn" onClick={() => void handleDeleteRun(r.run_id)}>Delete</button>
                   </div>
