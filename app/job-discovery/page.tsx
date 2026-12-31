@@ -1,367 +1,494 @@
 "use client";
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import WorkspaceNav from "@/app/components/workspace-nav";
-import {
-  DiscoveredJobCategory,
-  JOB_COMPANY_CATEGORIES,
-  JOB_DISCOVERY_CONNECTORS,
-  JobCompanyCategory,
-  JobDiscoveryConnector,
-  JobDiscoverySource,
-  RESUME_SKILL_PROFILES,
-} from "@/lib/job-discovery";
-import type { OutreachRole } from "@/lib/outreach";
+import { loadRecipients, saveRecipients } from "@/lib/outreach";
 
-type DiscoveredJob = {
+type SourceInfo = {
   id: string;
-  source_id: string | null;
-  company_name: string;
-  company_domain: string | null;
-  company_category: JobCompanyCategory | null;
-  external_job_id: string;
-  title: string;
+  label: string;
+  kind: "public" | "api_key";
+  configured: boolean;
+  small_org_focus: boolean;
   description: string;
-  required_skills: string[];
-  preferred_skills: string[];
-  experience_text: string;
+};
+
+type SourceStat = {
+  source: string;
+  label: string;
+  status: "pending" | "running" | "ok" | "skipped" | "error";
+  fetched_count: number;
+  within_hours_count: number;
+  matched_count: number;
+  message: string;
+};
+
+type FreshJobResult = {
+  job_key: string;
+  title: string;
+  company: string;
+  org_size: "small-scale" | "startup" | "mid-size" | "enterprise" | "unknown";
+  org_size_reason: string;
+  location: string;
+  workplace_type: string;
+  experience_required: string;
   experience_min: number | null;
   experience_max: number | null;
-  experience_status: "within-range" | "over-two-years" | "unspecified";
-  employment_type: string;
-  city: string;
-  state: string;
-  country: string;
-  work_mode: "remote" | "hybrid" | "on-site" | "unknown";
-  posted_at: string | null;
-  first_discovered_at: string;
-  last_updated_at: string | null;
-  source_platform: string;
-  original_url: string;
-  application_url: string;
-  applied_at: string | null;
-  job_category: DiscoveredJobCategory | null;
-  resume_recommendation: string;
-  match_score: number;
+  experience_match_status: "exact" | "overlap" | "unspecified";
+  required_skills: string[];
   matching_skills: string[];
-  missing_skills: string[];
+  match_score: number;
+  source: string;
+  source_label: string;
+  posted_at: string;
+  age_hours: number;
+  apply_url: string;
+  original_url: string;
+  emails: string[];
+  snippet: string;
+  salary: string;
+  is_matched?: boolean;
+  unmatched_reasons?: string[];
+  checked_at: string;
 };
 
-type Resume = { role: OutreachRole; file_name: string };
-type ProviderAvailability = { id: string; label: string; configured: boolean; note?: string };
-type DateFilter = "24h" | "3d" | "7d" | "30d";
-type SyncResult = {
-  syncedAt: string;
-  newCount: number;
-  successfulSources: number;
-  failedSources: number;
-  results: { company: string; connector: string; fetched: number; newCount: number; closedCount: number; warning?: string }[];
+type FreshJobRunSummary = {
+  run_id: string;
+  role: string;
+  min_experience: number;
+  max_experience: number;
+  hours: number;
+  location: string;
+  strict_title_match: boolean;
+  exp_mode: "strict" | "overlap" | "include-unspecified";
+  small_orgs_only: boolean;
+  status: "running" | "completed" | "stopped" | "error";
+  total_fetched: number;
+  within_hours_count: number;
+  matched_count: number;
+  small_org_count: number;
+  error_message?: string | null;
+  started_at: string;
+  finished_at?: string | null;
 };
 
-const LOCATIONS = ["Hyderabad", "Bengaluru", "Chennai", "Pune", "Mumbai", "Delhi NCR", "Noida", "Gurgaon", "Remote - India"];
-const DATE_FILTERS: { id: DateFilter; label: string; hours: number }[] = [
-  { id: "24h", label: "Last 24 hours", hours: 24 },
-  { id: "3d", label: "Last 3 days", hours: 72 },
-  { id: "7d", label: "Last 7 days", hours: 168 },
-  { id: "30d", label: "Last 30 days", hours: 720 },
-];
-const SOURCE_PRESETS: {
-  companyName: string;
-  companyDomain: string;
-  category: JobCompanyCategory;
-  connector: JobDiscoveryConnector;
-  boardKey: string;
-}[] = [
-  { companyName: "Amazon", companyDomain: "amazon.com", category: "product", connector: "amazon", boardKey: "india" },
-  { companyName: "PhonePe", companyDomain: "phonepe.com", category: "fintech", connector: "phonepe", boardKey: "phonepe" },
-  { companyName: "Paytm", companyDomain: "paytm.com", category: "fintech", connector: "lever", boardKey: "paytm" },
-];
-const CAREER_PAGES = [
-  { company: "Oracle", url: "https://careers.oracle.com/en/sites/jobsearch/jobs" },
-  { company: "Flipkart", url: "https://flipkart.turbohire.co/careerpage/4d757ba0-3d57-448a-b82c-238ed87ac90f" },
-];
+type FreshJobRunDetail = FreshJobRunSummary & {
+  source_stats: SourceStat[];
+  results: FreshJobResult[];
+  logs: LogEntry[];
+};
 
-function isWithinRange(date: string | null, hours: number) {
-  if (!date) return false;
-  const timestamp = new Date(date).getTime();
-  const now = Date.now();
-  return Number.isFinite(timestamp) && timestamp >= now - hours * 60 * 60 * 1000 && timestamp <= now;
+type LogEntry = {
+  level: string;
+  message: string;
+  timestamp: string;
+};
+
+const ROLE_PRESETS = ["Data Engineer", "SDE-1", "Backend Engineer", "AI/ML Engineer", "Full Stack Developer"];
+const HOUR_PRESETS = [6, 12, 24, 48, 72];
+const VISITED_STORAGE_KEY = "fresh_jobs_visited_urls_v1";
+
+function formatTime(iso: string) {
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return "--:--:--";
+  }
 }
 
-function timeSince(date: string | null) {
-  if (!date) return "Posting date unknown";
-  const ageMs = Date.now() - new Date(date).getTime();
-  if (!Number.isFinite(ageMs) || ageMs < 0) return "Posting date unknown";
-  const hours = Math.floor(ageMs / (60 * 60 * 1000));
-  if (hours < 1) return "Posted less than an hour ago";
-  if (hours < 24) return `Posted ${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `Posted ${days}d ago`;
+function formatDateShort(iso: string) {
+  try {
+    return new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return "";
+  }
 }
 
-function experienceLabel(job: DiscoveredJob) {
-  if (job.experience_status === "over-two-years") return `Over 2 years${job.experience_text ? ` · ${job.experience_text}` : ""}`;
-  if (job.experience_status === "unspecified") return "Experience not specified";
-  return job.experience_text || "Fresher / 0–2 years";
+function formatAge(ageHours: number) {
+  if (ageHours < 1) return `${Math.max(1, Math.round(ageHours * 60))}m ago`;
+  if (ageHours < 24) return `${ageHours.toFixed(ageHours < 10 ? 1 : 0)}h ago`;
+  return `${(ageHours / 24).toFixed(1)}d ago`;
 }
 
-function matchesLocation(job: DiscoveredJob, selected: string[]) {
-  if (selected.length === 0) return true;
-  return selected.some((location) => {
-    if (location === "Remote - India") {
-      return job.work_mode === "remote" && /india/i.test(`${job.city} ${job.state} ${job.country}`);
-    }
-    if (location === "Delhi NCR") {
-      return /delhi|gurgaon|gurugram|noida|faridabad/i.test(`${job.city} ${job.state}`);
-    }
-    if (location === "Bengaluru") {
-      return /bengaluru|bangalore/i.test(`${job.city} ${job.state}`);
-    }
-    return `${job.city} ${job.state} ${job.country}`.toLowerCase().includes(location.toLowerCase());
-  });
+function isWorkdayLink(url: string) {
+  return /myworkdayjobs\.com|myworkdaysite\.com|workday\.com/i.test(url);
 }
 
-export default function JobDiscoveryPage() {
-  const [jobs, setJobs] = useState<DiscoveredJob[]>([]);
-  const [sources, setSources] = useState<JobDiscoverySource[]>([]);
-  const [providers, setProviders] = useState<ProviderAvailability[]>([]);
-  const [resumes, setResumes] = useState<Resume[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [syncing, setSyncing] = useState(false);
-  const [savingSource, setSavingSource] = useState(false);
-  const [sourceError, setSourceError] = useState("");
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [syncResult, setSyncResult] = useState<SyncResult | null>(null);
-  const [dateFilter, setDateFilter] = useState<DateFilter>("7d");
-  const [selectedLocations, setSelectedLocations] = useState<string[]>(["Hyderabad", "Bengaluru", "Chennai", "Remote - India"]);
-  const [companyCategoryFilter, setCompanyCategoryFilter] = useState<JobCompanyCategory | "all">("all");
-  const [roleFilter, setRoleFilter] = useState<DiscoveredJobCategory | "all">("all");
-  const [includeUnknownDates, setIncludeUnknownDates] = useState(false);
-  const [includeUnspecifiedExperience, setIncludeUnspecifiedExperience] = useState(true);
-  const [includeOverTwoYears, setIncludeOverTwoYears] = useState(false);
-  const [showAppliedJobs, setShowAppliedJobs] = useState(false);
-  const [outreachJobId, setOutreachJobId] = useState("");
-  const [updatingAppliedJobId, setUpdatingAppliedJobId] = useState("");
-  const autoSyncStarted = useRef(false);
-  const [form, setForm] = useState({
-    companyName: "",
-    companyDomain: "",
-    category: "other" as JobCompanyCategory,
-    connector: "greenhouse" as JobDiscoveryConnector,
-    boardKey: "",
-  });
+function orgSizeLabel(size: FreshJobResult["org_size"]) {
+  if (size === "small-scale") return "Small-Scale";
+  if (size === "startup") return "Startup";
+  if (size === "mid-size") return "Mid-Size";
+  if (size === "enterprise") return "Enterprise";
+  return "Unknown";
+}
 
-  const loadData = useCallback(async (showLoading: boolean) => {
-    if (showLoading) setLoading(true);
-    setError("");
-    try {
-      const [sourcesResponse, jobsResponse, resumesResponse] = await Promise.all([
-        fetch("/api/job-discovery/sources", { cache: "no-store" }),
-        fetch("/api/job-discovery/jobs", { cache: "no-store" }),
-        fetch("/api/resumes", { cache: "no-store" }),
-      ]);
-      const [sourceData, jobsData, resumeData] = await Promise.all([
-        sourcesResponse.json(),
-        jobsResponse.json(),
-        resumesResponse.json(),
-      ]);
-      if (!sourcesResponse.ok) throw new Error(sourceData.error || "Could not load discovery sources.");
-      if (!jobsResponse.ok) throw new Error(jobsData.error || "Could not load discovered jobs.");
-      if (!resumesResponse.ok) throw new Error(resumeData.error || "Could not load your saved resumes.");
-      setSources(sourceData.sources || []);
-      setProviders(sourceData.providers || []);
-      setJobs(jobsData.jobs || []);
-      setResumes(resumeData.resumes || []);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not load Job Discovery Hub.");
-    } finally {
-      if (showLoading) setLoading(false);
+function scoreTier(score: number) {
+  if (score >= 75) return "is-high";
+  if (score >= 45) return "is-mid";
+  return "is-low";
+}
+
+export default function JobDiscoveryHubPage() {
+  const [notice, setNotice] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [backendOffline, setBackendOffline] = useState(false);
+
+  // Search form inputs
+  const [role, setRole] = useState("Data Engineer");
+  const [minExp, setMinExp] = useState(0);
+  const [maxExp, setMaxExp] = useState(2);
+  const [hours, setHours] = useState(24);
+  const [location, setLocation] = useState("India");
+  const [includeRemoteGlobal, setIncludeRemoteGlobal] = useState(true);
+  const [strictTitleMatch, setStrictTitleMatch] = useState(true);
+  const [expMode, setExpMode] = useState<"strict" | "overlap" | "include-unspecified">("include-unspecified");
+  const [smallOrgsOnly, setSmallOrgsOnly] = useState(true);
+  const [skillsText, setSkillsText] = useState("Python, SQL, PySpark, Databricks, Airflow, AWS, Azure, ETL");
+
+  // Sources & runs
+  const [sources, setSources] = useState<SourceInfo[]>([]);
+  const [selectedSources, setSelectedSources] = useState<string[]>([]);
+  const [runs, setRuns] = useState<FreshJobRunSummary[]>([]);
+
+  // Active / loaded run state
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [runStatus, setRunStatus] = useState<FreshJobRunSummary["status"] | "idle">("idle");
+  const [activeRunHours, setActiveRunHours] = useState(24);
+  const [totalFetched, setTotalFetched] = useState(0);
+  const [withinHoursCount, setWithinHoursCount] = useState(0);
+  const [sourceStats, setSourceStats] = useState<Record<string, SourceStat>>({});
+  const [results, setResults] = useState<FreshJobResult[]>([]);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [isStarting, setIsStarting] = useState(false);
+
+  // UI toggles
+  const [showTelemetry, setShowTelemetry] = useState(true);
+  const [showLogs, setShowLogs] = useState(false);
+
+  // Client table filters & state
+  const [viewMode, setViewMode] = useState<"matched" | "all">("matched");
+  const [filterQuery, setFilterQuery] = useState("");
+  const [filterSource, setFilterSource] = useState("all");
+  const [filterSize, setFilterSize] = useState("all");
+  const [filterEmailOnly, setFilterEmailOnly] = useState(false);
+  const [filterRemoteOnly, setFilterRemoteOnly] = useState(false);
+  const [visitedUrls, setVisitedUrls] = useState<Set<string>>(new Set());
+  const [recipientSet, setRecipientSet] = useState<Set<string>>(new Set());
+  const [addedToOutreachCount, setAddedToOutreachCount] = useState(0);
+
+  const esRef = useRef<EventSource | null>(null);
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const closeStream = useCallback(() => {
+    if (esRef.current) {
+      esRef.current.close();
+      esRef.current = null;
     }
   }, []);
 
-  const syncSources = useCallback(async (configuredSources = sources) => {
-    if (configuredSources.length === 0 && !providers.some((provider) => provider.configured)) {
-      setNotice("Configure a supported job-search provider or add a public ATS board to start.");
+  const loadBootstrap = useCallback(async () => {
+    try {
+      const [sRes, rRes] = await Promise.all([
+        fetch("/api/fresh-jobs/sources", { cache: "no-store" }),
+        fetch("/api/fresh-jobs/runs", { cache: "no-store" }),
+      ]);
+      if (sRes.status === 503 || rRes.status === 503) {
+        setBackendOffline(true);
+        return;
+      }
+      setBackendOffline(false);
+      if (sRes.ok) {
+        const list = (await sRes.json()) as SourceInfo[];
+        setSources(list);
+        setSelectedSources((prev) => (prev.length > 0 ? prev : list.filter((s) => s.configured).map((s) => s.id)));
+      }
+      if (rRes.ok) {
+        const list = (await rRes.json()) as FreshJobRunSummary[];
+        setRuns(Array.isArray(list) ? list : []);
+      }
+    } catch {
+      setBackendOffline(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const existing = loadRecipients();
+      setRecipientSet(new Set(existing.map((e) => e.toLowerCase())));
+    } catch {}
+    try {
+      const raw = localStorage.getItem(VISITED_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as string[];
+        if (Array.isArray(parsed)) setVisitedUrls(new Set(parsed));
+      }
+    } catch {}
+    void fetch("/api/linkedin/posts/visited", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : []))
+      .then((rows: { url?: string }[]) => {
+        if (!Array.isArray(rows)) return;
+        setVisitedUrls((prev) => {
+          const next = new Set(prev);
+          rows.forEach((row) => { if (row?.url) next.add(row.url); });
+          return next;
+        });
+      })
+      .catch(() => {});
+
+    void loadBootstrap();
+    return () => closeStream();
+  }, [closeStream, loadBootstrap]);
+
+  useEffect(() => {
+    if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+  }, [logs, showLogs]);
+
+  const markVisited = useCallback((url: string) => {
+    setVisitedUrls((prev) => {
+      const next = new Set(prev);
+      next.add(url);
+      try {
+        localStorage.setItem(VISITED_STORAGE_KEY, JSON.stringify(Array.from(next).slice(-500)));
+      } catch {}
+      return next;
+    });
+    void fetch("/api/linkedin/posts/visited", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, kind: "apply" }),
+    }).catch(() => {});
+  }, []);
+
+  const attachStream = useCallback((runId: string) => {
+    closeStream();
+    const es = new EventSource(`/api/fresh-jobs/stream/${encodeURIComponent(runId)}`);
+    esRef.current = es;
+
+    es.addEventListener("log", (ev) => {
+      try {
+        const entry = JSON.parse((ev as MessageEvent).data) as LogEntry;
+        setLogs((prev) => [...prev, entry]);
+      } catch {}
+    });
+    es.addEventListener("source_stat", (ev) => {
+      try {
+        const stat = JSON.parse((ev as MessageEvent).data) as SourceStat;
+        setSourceStats((prev) => ({ ...prev, [stat.source]: stat }));
+      } catch {}
+    });
+    es.addEventListener("result", (ev) => {
+      try {
+        const item = JSON.parse((ev as MessageEvent).data) as FreshJobResult;
+        setResults((prev) => {
+          if (prev.some((x) => x.job_key === item.job_key)) return prev;
+          return [...prev, item].sort((a, b) => {
+            const am = a.is_matched !== false ? 0 : 1;
+            const bm = b.is_matched !== false ? 0 : 1;
+            if (am !== bm) return am - bm;
+            return b.match_score - a.match_score || a.age_hours - b.age_hours;
+          });
+        });
+      } catch {}
+    });
+    es.addEventListener("done", (ev) => {
+      try {
+        const d = JSON.parse((ev as MessageEvent).data) as Partial<FreshJobRunSummary>;
+        if (d.status) setRunStatus(d.status);
+        if (typeof d.total_fetched === "number") setTotalFetched(d.total_fetched);
+        if (typeof d.within_hours_count === "number") setWithinHoursCount(d.within_hours_count);
+      } catch {}
+      void loadBootstrap();
+      es.close();
+      if (esRef.current === es) esRef.current = null;
+    });
+  }, [closeStream, loadBootstrap]);
+
+  async function handleStart(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!role.trim()) return;
+    if (maxExp < minExp) {
+      setNotice({ type: "error", text: "Maximum experience must be greater than or equal to minimum experience." });
       return;
     }
-    setSyncing(true);
-    setError("");
-    setNotice("");
+    setIsStarting(true);
+    setNotice(null);
+    setResults([]);
+    setLogs([]);
+    setSourceStats({});
+    setTotalFetched(0);
+    setWithinHoursCount(0);
+    setViewMode("matched");
+    setFilterEmailOnly(false);
+    setFilterRemoteOnly(false);
+    setShowTelemetry(true);
+    setActiveRunHours(hours);
     try {
-      const response = await fetch("/api/job-discovery/sync", { method: "POST" });
-      const data: SyncResult & { error?: string } = await response.json();
-      if (!response.ok) throw new Error(data.error || "Could not sync job boards.");
-      setSyncResult(data);
-      setNotice(`Checked ${data.successfulSources} of ${data.results.length} sources and found ${data.newCount} newly discovered job${data.newCount === 1 ? "" : "s"}.`);
-      await loadData(false);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not sync job boards.");
-    } finally {
-      setSyncing(false);
-    }
-  }, [loadData, providers, sources]);
-
-  useEffect(() => {
-    void loadData(true).then(() => undefined);
-  }, [loadData]);
-
-  useEffect(() => {
-    if (!loading && (sources.length > 0 || providers.some((provider) => provider.configured)) && !autoSyncStarted.current) {
-      autoSyncStarted.current = true;
-      void syncSources();
-    }
-  }, [loading, sources.length, providers, syncSources]);
-
-  const selectedDateFilter = DATE_FILTERS.find((item) => item.id === dateFilter) || DATE_FILTERS[0];
-  const jobsWithinDate = jobs.filter((job) =>
-    isWithinRange(job.posted_at, selectedDateFilter.hours) || (!job.posted_at && includeUnknownDates),
-  );
-  const filteredJobs = useMemo(() => jobsWithinDate
-    .filter((job) => showAppliedJobs || !job.applied_at)
-    .filter((job) => includeOverTwoYears || job.experience_status !== "over-two-years")
-    .filter((job) => includeUnspecifiedExperience || job.experience_status !== "unspecified")
-    .filter((job) => roleFilter === "all"
-      || (roleFilter === "other" ? !job.job_category || job.job_category === "other" : job.job_category === roleFilter))
-    .filter((job) => companyCategoryFilter === "all" || job.company_category === companyCategoryFilter)
-    .filter((job) => matchesLocation(job, selectedLocations))
-    .sort((left, right) => right.match_score - left.match_score
-      || (right.posted_at ? new Date(right.posted_at).getTime() : 0) - (left.posted_at ? new Date(left.posted_at).getTime() : 0)),
-  [jobsWithinDate, showAppliedJobs, includeOverTwoYears, includeUnspecifiedExperience, roleFilter, companyCategoryFilter, selectedLocations]);
-
-  const summary = [
-    { label: "Open jobs", value: jobs.length },
-    { label: "Applied", value: jobs.filter((job) => Boolean(job.applied_at)).length },
-    { label: "Posted in 7 days", value: jobs.filter((job) => isWithinRange(job.posted_at, 168)).length },
-    { label: "Fresher / entry-level", value: jobs.filter((job) => job.experience_min === 0).length },
-    { label: "SDE-1", value: jobs.filter((job) => job.job_category === "sde1").length },
-    { label: "Data Engineer", value: jobs.filter((job) => job.job_category === "data-engineer").length },
-    { label: "AI / ML", value: jobs.filter((job) => job.job_category === "ai-ml").length },
-    { label: "Product-based", value: jobs.filter((job) => job.company_category === "product").length },
-    { label: "High match (70%+)", value: jobs.filter((job) => job.match_score >= 70).length },
-  ];
-
-  async function saveSource(sourceForm: typeof form) {
-    setSavingSource(true);
-    setSourceError("");
-    setNotice("");
-    try {
-      const response = await fetch("/api/job-discovery/sources", {
+      const skills = skillsText.split(",").map((s) => s.trim()).filter(Boolean);
+      const res = await fetch("/api/fresh-jobs/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(sourceForm),
+        body: JSON.stringify({
+          role: role.trim(),
+          min_experience: Number(minExp),
+          max_experience: Number(maxExp),
+          hours: Math.max(1, Math.round(Number(hours))),
+          location: location.trim(),
+          include_remote_global: includeRemoteGlobal,
+          strict_title_match: strictTitleMatch,
+          exp_mode: expMode,
+          small_orgs_only: smallOrgsOnly,
+          sources: selectedSources,
+          skills,
+        }),
       });
-      const data: { error?: string; source?: JobDiscoverySource } = await response.json();
-      if (!response.ok) throw new Error(data.error || "Could not save this source.");
-      if (!data.source) throw new Error("The source was saved but could not be loaded.");
-      setNotice("Company board saved. Starting a sync now.");
-      autoSyncStarted.current = true;
-      await loadData(false);
-      const updatedSources = [
-        ...sources.filter((source) => source.id !== data.source?.id),
-        data.source,
-      ];
-      await syncSources(updatedSources);
-    } catch (reason) {
-      setSourceError(reason instanceof Error ? reason.message : "Could not save this source.");
+      const data = (await res.json()) as FreshJobRunSummary & { detail?: string; error?: string };
+      if (!res.ok || !data.run_id) {
+        throw new Error(data.error || data.detail || "Could not start job discovery scan.");
+      }
+      setActiveRunId(data.run_id);
+      setRunStatus("running");
+      attachStream(data.run_id);
+      setNotice({
+        type: "success",
+        text: `Scanning ${selectedSources.length || sources.length} source(s) for "${role.trim()}" (${minExp}–${maxExp} yrs, past ${hours}h).`,
+      });
+      void loadBootstrap();
+    } catch (err) {
+      setNotice({ type: "error", text: err instanceof Error ? err.message : "Failed to start scan." });
     } finally {
-      setSavingSource(false);
+      setIsStarting(false);
     }
   }
 
-  async function addSource(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    await saveSource(form);
+  async function handleStop() {
+    if (!activeRunId) return;
+    await fetch(`/api/fresh-jobs/stop/${encodeURIComponent(activeRunId)}`, { method: "POST" });
   }
 
-  async function removeSource(id: string) {
-    setSourceError("");
-    const response = await fetch(`/api/job-discovery/sources?id=${encodeURIComponent(id)}`, { method: "DELETE" });
-    const data: { error?: string } = await response.json();
-    if (!response.ok) {
-      setSourceError(data.error || "Could not remove this source.");
+  async function handleLoadRun(runId: string) {
+    closeStream();
+    const res = await fetch(`/api/fresh-jobs/runs/${encodeURIComponent(runId)}`, { cache: "no-store" });
+    if (!res.ok) return;
+    const d = (await res.json()) as FreshJobRunDetail;
+    setActiveRunId(d.run_id);
+    setRunStatus(d.status);
+    setActiveRunHours(d.hours);
+    setTotalFetched(d.total_fetched);
+    setWithinHoursCount(d.within_hours_count);
+    setResults(d.results || []);
+    setViewMode("matched");
+    setFilterEmailOnly(false);
+    setFilterRemoteOnly(false);
+    setLogs(d.logs || []);
+    const map: Record<string, SourceStat> = {};
+    (d.source_stats || []).forEach((s) => { map[s.source] = s; });
+    setSourceStats(map);
+    if (d.status === "running") attachStream(d.run_id);
+  }
+
+  async function handleDeleteRun(runId: string) {
+    const res = await fetch(`/api/fresh-jobs/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+    if (res.ok) {
+      setRuns((cur) => cur.filter((r) => r.run_id !== runId));
+      if (activeRunId === runId) {
+        setActiveRunId(null);
+        setRunStatus("idle");
+        setResults([]);
+        setLogs([]);
+        setSourceStats({});
+      }
+      setNotice({ type: "success", text: "Deleted run from local history." });
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
+      setNotice({ type: "error", text: err.error || err.detail || "Could not delete run." });
+    }
+  }
+
+  function toggleSource(id: string) {
+    setSelectedSources((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  }
+
+  const statList = useMemo(() => Object.values(sourceStats), [sourceStats]);
+  const liveFetched = statList.reduce((acc, s) => acc + s.fetched_count, 0) || totalFetched;
+  const liveWithin = statList.reduce((acc, s) => acc + s.within_hours_count, 0) || withinHoursCount;
+  const matchedResults = useMemo(() => results.filter((r) => r.is_matched !== false), [results]);
+  const smallOrgCount = useMemo(
+    () => matchedResults.filter((r) => r.org_size === "small-scale" || r.org_size === "startup").length,
+    [matchedResults],
+  );
+  const allEmailCount = useMemo(() => results.filter((r) => r.emails && r.emails.length > 0).length, [results]);
+  const matchedEmailCount = useMemo(() => matchedResults.filter((r) => r.emails && r.emails.length > 0).length, [matchedResults]);
+  const emailCount = viewMode === "matched" ? matchedEmailCount : allEmailCount;
+  const configuredCount = useMemo(() => sources.filter((s) => s.configured).length, [sources]);
+
+  const filteredResults = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    return results.filter((r) => {
+      if (viewMode === "matched" && r.is_matched === false) return false;
+      if (filterEmailOnly && (!r.emails || r.emails.length === 0)) return false;
+      if (filterRemoteOnly && !/remote|homeoffice|wfh|worldwide|anywhere/i.test(`${r.workplace_type} ${r.location}`)) return false;
+      if (filterSource !== "all" && r.source !== filterSource) return false;
+      if (filterSize === "small" && r.org_size !== "small-scale" && r.org_size !== "startup") return false;
+      if (filterSize !== "all" && filterSize !== "small" && r.org_size !== filterSize) return false;
+      if (q) {
+        const hay = `${r.title} ${r.company} ${r.location} ${r.required_skills.join(" ")} ${r.emails.join(" ")} ${(r.unmatched_reasons || []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [results, viewMode, filterEmailOnly, filterRemoteOnly, filterQuery, filterSource, filterSize]);
+
+  const visibleUniqueEmails = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const job of filteredResults) {
+      for (const e of job.emails || []) {
+        const low = e.toLowerCase();
+        if (!seen.has(low)) {
+          seen.add(low);
+          list.push(e);
+        }
+      }
+    }
+    return list;
+  }, [filteredResults]);
+
+  const handleCopyEmails = useCallback(async (emails: string[]) => {
+    if (emails.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(emails.join(", "));
+      setNotice({ type: "success", text: `Copied ${emails.length} unique email(s) to clipboard.` });
+    } catch {
+      setNotice({ type: "error", text: "Could not access clipboard." });
+    }
+  }, []);
+
+  const handleAddEmailsToRecipients = useCallback((emails: string[], label: string) => {
+    const clean = Array.from(
+      new Map(emails.map((e) => e.trim()).filter(Boolean).map((e) => [e.toLowerCase(), e])).values(),
+    );
+    if (clean.length === 0) {
+      setNotice({ type: "error", text: "No emails available to add." });
       return;
     }
-    setNotice("Source and its cached postings removed.");
-    setSyncResult(null);
-    await loadData(false);
-  }
-
-  async function startOutreach(job: DiscoveredJob) {
-    setOutreachJobId(job.id);
-    setError("");
-    try {
-      const response = await fetch(`/api/job-discovery/${encodeURIComponent(job.id)}/outreach`, { method: "POST" });
-      const data: { error?: string; jobId?: string } = await response.json();
-      if (!response.ok || !data.jobId) throw new Error(data.error || "Could not prepare this job for outreach.");
-      window.location.assign(`/outreach/prepare?jobId=${encodeURIComponent(data.jobId)}&autoSearch=1`);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not start referral outreach.");
-      setOutreachJobId("");
+    const existing = loadRecipients();
+    const known = new Set(existing.map((e) => e.toLowerCase()));
+    const additions = clean.filter((e) => !known.has(e.toLowerCase()));
+    if (additions.length === 0) {
+      setNotice({ type: "success", text: `${label} already in Outreach recipients.` });
+      return;
     }
-  }
+    const merged = [...existing, ...additions];
+    saveRecipients(merged);
+    setRecipientSet(new Set(merged.map((e) => e.toLowerCase())));
+    setAddedToOutreachCount((prev) => prev + additions.length);
+    setNotice({
+      type: "success",
+      text: `Added ${additions.length} email${additions.length === 1 ? "" : "s"} to Outreach recipients.`,
+    });
+  }, []);
 
-  async function setApplied(job: DiscoveredJob, applied: boolean) {
-    setUpdatingAppliedJobId(job.id);
-    setError("");
-    try {
-      const response = await fetch(`/api/job-discovery/${encodeURIComponent(job.id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ applied }),
-      });
-      const data: { error?: string; applied_at?: string | null } = await response.json();
-      if (!response.ok) throw new Error(data.error || "Could not update applied status.");
-      setJobs((current) => current.map((item) =>
-        item.id === job.id ? { ...item, applied_at: data.applied_at || null } : item,
-      ));
-      setNotice(applied ? "Job marked as applied." : "Applied status removed.");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not update applied status.");
-    } finally {
-      setUpdatingAppliedJobId("");
-    }
-  }
-
-  function toggleLocation(location: string) {
-    setSelectedLocations((current) =>
-      current.includes(location) ? current.filter((value) => value !== location) : [...current, location],
-    );
-  }
-
-  const resumeRole: Partial<Record<DiscoveredJobCategory, OutreachRole>> = {
-    sde1: "sde1",
-    "data-engineer": "data-engineer",
-    "ai-ml": "ai-ml",
-  };
-
-  if (loading) {
-    return (
-      <main className="app-shell">
-        <div className="background-glow background-glow-one" aria-hidden="true" />
-        <div className="workspace discovery-loading" role="status" aria-live="polite">
-          <div className="discovery-loading-heading">
-            <span className="discovery-loading-orbit" aria-hidden="true"><span /></span>
-            <div><p className="eyebrow">JOB DISCOVERY HUB</p><h1>Finding your next opportunity</h1><p>Loading your saved sources and recent listings...</p></div>
-          </div>
-          <div className="discovery-loading-stats" aria-hidden="true">
-            {Array.from({ length: 4 }, (_, index) => <div className="discovery-skeleton discovery-skeleton-stat" key={index} />)}
-          </div>
-          <div className="discovery-loading-cards" aria-hidden="true">
-            {Array.from({ length: 3 }, (_, index) => (
-              <article className="discovery-skeleton-card" key={index}>
-                <div className="discovery-skeleton discovery-skeleton-short" />
-                <div className="discovery-skeleton discovery-skeleton-title" />
-                <div className="discovery-skeleton discovery-skeleton-line" />
-                <div className="discovery-skeleton discovery-skeleton-line discovery-skeleton-line-short" />
-                <div className="discovery-skeleton discovery-skeleton-action" />
-              </article>
-            ))}
-          </div>
-        </div>
-      </main>
-    );
-  }
+  const isRunning = runStatus === "running";
 
   return (
     <main className="app-shell">
@@ -369,303 +496,646 @@ export default function JobDiscoveryPage() {
       <div className="background-glow background-glow-two" aria-hidden="true" />
       <div className="workspace">
         <header className="topbar">
-          <a className="brand-lockup" href="/" aria-label="Smart Gmail Sender home">
+          <Link className="brand-lockup" href="/" aria-label="Smart Gmail Sender home">
             <span className="brand-mark" aria-hidden="true">M</span>
             <span className="brand-copy"><strong>Smart Mail</strong><span>GMAIL WORKSPACE</span></span>
-          </a>
+          </Link>
           <WorkspaceNav />
         </header>
 
-        <section className="feature-hero">
-          <p className="eyebrow"><span className="eyebrow-mark" /> CENTRALIZED JOB DISCOVERY</p>
-          <h1>Find the right role,<br /><span>then reach the right team.</span></h1>
-          <p>Discover all available postings from configured public ATS boards and search providers, then filter SDE, Data Engineering, and AI/ML roles. Original posting dates stay unknown when a source does not provide them.</p>
-          <div className="manual-source-note">
-            Connect Adzuna, Jooble, JSearch, or public Remote OK alongside Greenhouse, Lever, Ashby, SmartRecruiters, and the Amazon Jobs India feed. It does not scrape LinkedIn, Naukri, Indeed, Wellfound, or Foundit, or bypass portal restrictions.
+        {/* Refined Hero */}
+        <section className="jdh-hero">
+          <div className="feature-hero jdh-hero-copy" style={{ marginBottom: 0 }}>
+            <p className="eyebrow"><span className="eyebrow-mark" /> JOB DISCOVERY HUB</p>
+            <h1>Fresh roles from small-scale<br /><span>orgs &amp; startups.</span></h1>
+            <p>
+              Scans 13 sources including 32 Ashby, Lever &amp; Greenhouse startup boards, Hacker News founder posts, remote feeds, and multi-query India aggregators.
+            </p>
+          </div>
+          <div className="jdh-hero-actions">
+            <span className={`jdh-live-pill ${backendOffline ? "is-offline" : isRunning ? "is-scanning" : ""}`}>
+              <span className="jdh-live-dot" aria-hidden="true" />
+              {backendOffline
+                ? "Backend Offline"
+                : isRunning
+                  ? `Scanning ${statList.filter((s) => s.status === "ok").length}/${statList.length || selectedSources.length} sources...`
+                  : `${configuredCount || 12} Sources Ready`}
+            </span>
+            {addedToOutreachCount > 0 && (
+              <Link href="/" className="jdh-btn-success">
+                Open Outreach ({addedToOutreachCount} added) →
+              </Link>
+            )}
           </div>
         </section>
 
-        {error && <p className="reply-global-error" role="alert">{error}</p>}
-        {notice && <p className="reply-global-notice" role="status">{notice}</p>}
-
-        <section className="discovery-summary" aria-label="Job discovery summary">
-          {summary.map((card) => (
-            <article className="discovery-stat" key={card.label}>
-              <span>{card.label}</span>
-              <strong>{card.value}</strong>
-            </article>
-          ))}
-        </section>
-
-        <section className="feature-grid discovery-setup">
-          <form className="feature-card" onSubmit={(event) => void addSource(event)}>
-            <div className="feature-heading">
-              <div><p className="eyebrow">PUBLIC JOB BOARDS</p><h2>Configure a company source</h2></div>
-              <span className="feature-count">{sources.length} active</span>
+        {backendOffline && (
+          <div className="li-banner li-banner-offline" role="alert" style={{ marginBottom: 16 }}>
+            <div>
+              <strong>Local automation backend is offline</strong>
+              Restart <code>backend\main.py</code> (<code>cd backend; .\.venv\Scripts\python.exe main.py</code>) and click refresh.
             </div>
-            <div className="discovery-source-presets">
-              <div><strong>Quick-add verified feeds</strong><span>Saved privately and synced immediately</span></div>
-              <div className="discovery-source-preset-buttons">
-                {SOURCE_PRESETS.map((preset) => (
+            <button type="button" className="jdh-btn-ghost" onClick={() => void loadBootstrap()}>Check again</button>
+          </div>
+        )}
+
+        {notice && (
+          <p className={`notice ${notice.type}`} style={{ marginBottom: 16 }} role="status">
+            <span className="notice-icon">{notice.type === "success" ? "✓" : "!"}</span>
+            <span>{notice.text}</span>
+          </p>
+        )}
+
+        {/* Full-Width Balanced Search Command Card */}
+        <section className="jdh-card">
+          <div className="jdh-card-head">
+            <div>
+              <p className="jdh-card-eyebrow">Multi-Source Scanner</p>
+              <h2>Configure Search &amp; Filters</h2>
+            </div>
+            <span className="li-badge-found">Small-Scale + Remote Priority</span>
+          </div>
+
+          <form onSubmit={handleStart}>
+            {/* Row 1: Role + Experience + Hours */}
+            <div className="jdh-form-row-top">
+              <label className="jdh-field">
+                <span className="jdh-field-label">Target Role / Job Title</span>
+                <input
+                  type="text"
+                  required
+                  className="jdh-input"
+                  disabled={isRunning}
+                  value={role}
+                  onChange={(e) => setRole(e.target.value)}
+                  placeholder="e.g., Data Engineer, Backend Engineer"
+                />
+              </label>
+              <label className="jdh-field">
+                <span className="jdh-field-label">Min Exp (yrs)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={30}
+                  step={0.5}
+                  className="jdh-input"
+                  disabled={isRunning}
+                  value={minExp}
+                  onChange={(e) => setMinExp(Number(e.target.value))}
+                />
+              </label>
+              <label className="jdh-field">
+                <span className="jdh-field-label">Max Exp (yrs)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={30}
+                  step={0.5}
+                  className="jdh-input"
+                  disabled={isRunning}
+                  value={maxExp}
+                  onChange={(e) => setMaxExp(Number(e.target.value))}
+                />
+              </label>
+              <label className="jdh-field">
+                <span className="jdh-field-label">Lookback Hours</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={720}
+                  step={1}
+                  className="jdh-input"
+                  disabled={isRunning}
+                  value={hours}
+                  onChange={(e) => setHours(Number(e.target.value))}
+                />
+              </label>
+            </div>
+
+            {/* Quick Presets Row */}
+            <div className="jdh-presets-bar">
+              <div className="jdh-preset-group">
+                <span className="jdh-preset-caption">Quick roles</span>
+                {ROLE_PRESETS.map((preset) => (
                   <button
-                    className="add-lead-button"
+                    key={preset}
                     type="button"
-                    key={preset.companyName}
-                    disabled={savingSource || syncing}
-                    onClick={() => void saveSource(preset)}
+                    className={`fj-chip-btn ${role.toLowerCase() === preset.toLowerCase() ? "is-active" : ""}`}
+                    disabled={isRunning}
+                    onClick={() => setRole(preset)}
                   >
-                    {savingSource ? "Adding..." : `Add ${preset.companyName}`}
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <div className="jdh-segmented" role="group" aria-label="Lookback window presets">
+                {HOUR_PRESETS.map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    className={`jdh-seg-btn ${hours === h ? "is-active" : ""}`}
+                    disabled={isRunning}
+                    onClick={() => setHours(h)}
+                  >
+                    {h === 24 ? "24h" : `${h}h`}
                   </button>
                 ))}
               </div>
             </div>
-            <div className="discovery-form-grid">
-              <label className="form-field">
-                <span className="field-heading"><span>Company name</span></span>
-                <input value={form.companyName} onChange={(event) => setForm((current) => ({ ...current, companyName: event.target.value }))} maxLength={160} required />
-              </label>
-              <label className="form-field">
-                <span className="field-heading"><span>Company domain</span></span>
-                <input value={form.companyDomain} onChange={(event) => setForm((current) => ({ ...current, companyDomain: event.target.value }))} placeholder="example.com" required />
-              </label>
-              <label className="form-field">
-                <span className="field-heading"><span>Company category</span><span className="field-caption">Set separately from job text</span></span>
-                <select value={form.category} onChange={(event) => setForm((current) => ({ ...current, category: event.target.value as JobCompanyCategory }))}>
-                  {JOB_COMPANY_CATEGORIES.map((category) => <option value={category.id} key={category.id}>{category.label}</option>)}
-                </select>
-              </label>
-              <label className="form-field">
-                <span className="field-heading"><span>ATS platform</span></span>
-                <select value={form.connector} onChange={(event) => setForm((current) => ({ ...current, connector: event.target.value as JobDiscoveryConnector }))}>
-                  {JOB_DISCOVERY_CONNECTORS.map((connector) => <option value={connector.id} key={connector.id}>{connector.label}</option>)}
-                </select>
-              </label>
-              <label className="form-field discovery-board-key">
-                <span className="field-heading">
-                  <span>{JOB_DISCOVERY_CONNECTORS.find((item) => item.id === form.connector)?.keyLabel}</span>
-                  <span className="field-caption">{form.connector === "amazon" ? "India feed only" : "Public board identifier"}</span>
-                </span>
-                <input value={form.boardKey} onChange={(event) => setForm((current) => ({ ...current, boardKey: event.target.value }))} placeholder={form.connector === "amazon" ? "india" : "Company ATS board ID"} required />
-              </label>
-            </div>
-            {sourceError && <p className="reply-global-error" role="alert">{sourceError}</p>}
-            <button className="primary-button" type="submit" disabled={savingSource || syncing}>{savingSource ? "Saving source..." : "Add company board"}</button>
-            <p className="field-help">
-              {form.connector === "amazon"
-                ? "The Amazon Jobs connector currently syncs its public India feed."
-                : form.connector === "phonepe"
-                  ? "PhonePe's public feed does not provide original posting dates; these remain unknown and must be included in the date filters."
-                  : "Add a public board identifier from the company career site's ATS URL."}
-              {" "}Sources and company categories are private to your connected account.
-            </p>
-          </form>
 
-          <section className="feature-card" aria-label="Configured company sources">
-            <div className="feature-heading">
-              <div><p className="eyebrow">CONFIGURED SOURCES</p><h2>Company boards</h2></div>
-              <button className="add-lead-button" type="button" onClick={() => void syncSources()} disabled={syncing || (sources.length === 0 && !providers.some((provider) => provider.configured))}>
-                {syncing ? "Refreshing..." : "Refresh jobs"}
-              </button>
+            {/* Row 2: Location + Exp Mode + Skills */}
+            <div className="jdh-form-row-mid">
+              <label className="jdh-field">
+                <span className="jdh-field-label">Location (blank = global)</span>
+                <input
+                  type="text"
+                  className="jdh-input"
+                  disabled={isRunning}
+                  value={location}
+                  onChange={(e) => setLocation(e.target.value)}
+                  placeholder="India, Remote, Bengaluru..."
+                />
+              </label>
+              <label className="jdh-field">
+                <span className="jdh-field-label">Experience Match Mode</span>
+                <select
+                  className="jdh-select"
+                  value={expMode}
+                  disabled={isRunning}
+                  onChange={(e) => setExpMode(e.target.value as typeof expMode)}
+                >
+                  <option value="include-unspecified">Strict + unspecified exp (recommended)</option>
+                  <option value="overlap">Overlaps min–max range</option>
+                  <option value="strict">Strict stated range only</option>
+                </select>
+              </label>
+              <label className="jdh-field">
+                <span className="jdh-field-label">Skills for Scoring (comma-separated)</span>
+                <input
+                  type="text"
+                  className="jdh-input"
+                  disabled={isRunning}
+                  value={skillsText}
+                  onChange={(e) => setSkillsText(e.target.value)}
+                  placeholder="Python, SQL, PySpark, Databricks..."
+                />
+              </label>
             </div>
-            {sources.length === 0 ? (
-              <div className="jobs-empty"><strong>No company boards configured</strong><span>API search providers can still discover jobs below.</span></div>
+
+            {/* Row 3: Preference Pills */}
+            <div className="jdh-prefs-row">
+              <label className={`jdh-pref-pill ${strictTitleMatch ? "is-checked" : ""}`}>
+                <input type="checkbox" checked={strictTitleMatch} disabled={isRunning} onChange={(e) => setStrictTitleMatch(e.target.checked)} />
+                <span>Exact role title only</span>
+              </label>
+              <label className={`jdh-pref-pill ${smallOrgsOnly ? "is-checked" : ""}`}>
+                <input type="checkbox" checked={smallOrgsOnly} disabled={isRunning} onChange={(e) => setSmallOrgsOnly(e.target.checked)} />
+                <span>Small-scale &amp; startups only</span>
+              </label>
+              <label className={`jdh-pref-pill ${includeRemoteGlobal ? "is-checked" : ""}`}>
+                <input type="checkbox" checked={includeRemoteGlobal} disabled={isRunning} onChange={(e) => setIncludeRemoteGlobal(e.target.checked)} />
+                <span>Include Remote / WFH (preferred)</span>
+              </label>
+            </div>
+
+            {/* Row 4: Source Selector Tray */}
+            <div className="jdh-sources-panel">
+              <div className="jdh-sources-head">
+                <strong>Active Sources ({selectedSources.length} / {configuredCount || sources.length} selected)</strong>
+                <div className="jdh-preset-group">
+                  <button
+                    type="button"
+                    className="fj-chip-btn"
+                    disabled={isRunning}
+                    onClick={() => setSelectedSources(sources.filter((s) => s.configured).map((s) => s.id))}
+                  >
+                    Select all ready
+                  </button>
+                  <button
+                    type="button"
+                    className="fj-chip-btn"
+                    disabled={isRunning}
+                    onClick={() => setSelectedSources(sources.filter((s) => s.configured && s.kind === "public").map((s) => s.id))}
+                  >
+                    Public startup only
+                  </button>
+                </div>
+              </div>
+              <div className="jdh-sources-chips">
+                {sources.map((src) => {
+                  const active = selectedSources.includes(src.id);
+                  const chipClass = !src.configured
+                    ? "jdh-src-chip is-disabled"
+                    : src.kind === "api_key"
+                      ? `jdh-src-chip is-api ${active ? "is-active" : ""}`
+                      : `jdh-src-chip ${active ? "is-active" : ""}`;
+                  return (
+                    <button
+                      key={src.id}
+                      type="button"
+                      disabled={isRunning || !src.configured}
+                      title={src.configured ? src.description : "API key not configured in .env.local"}
+                      className={chipClass}
+                      onClick={() => toggleSource(src.id)}
+                    >
+                      <span className="jdh-src-dot" aria-hidden="true" />
+                      <span>{src.label}</span>
+                      {!src.configured && <span style={{ fontSize: 10 }}>(no key)</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Footer CTA Bar */}
+            <div className="jdh-form-footer">
+              <div className="jdh-criteria-summary">
+                <span>Searching:</span>
+                <span className="jdh-summary-tag">{role || "—"}</span>
+                <span className="jdh-summary-tag">{minExp}–{maxExp} yrs</span>
+                <span className="jdh-summary-tag">Past {hours}h</span>
+                <span className="jdh-summary-tag">{location.trim() || "Global"}{includeRemoteGlobal ? " + Remote" : ""}</span>
+              </div>
+              <div className="jdh-cta-group">
+                {isRunning && (
+                  <button type="button" className="li-stop-button" style={{ height: 42 }} onClick={() => void handleStop()}>
+                    Stop Scan
+                  </button>
+                )}
+                <button type="submit" className="jdh-btn-primary" disabled={isRunning || isStarting || backendOffline}>
+                  {isStarting ? "Launching..." : isRunning ? "Scanning Sources..." : `Find Past ${hours}h Matches`}
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        {/* Results & Telemetry Card */}
+        {(runStatus !== "idle" || statList.length > 0 || results.length > 0) && (
+          <section className="jdh-card">
+            <div className="jdh-card-head">
+              <div>
+                <p className="jdh-card-eyebrow">Live Results · Past {activeRunHours}h</p>
+                <h2>
+                  {isRunning ? "Scanning job boards..." : `${matchedResults.length} exact match${matchedResults.length === 1 ? "" : "es"} found`}
+                </h2>
+              </div>
+              <div className="jdh-hero-actions">
+                <span className={`li-status-badge ${runStatus === "completed" ? "completed" : runStatus}`}>{runStatus}</span>
+                {activeRunId && (
+                  <>
+                    <a href={`/api/fresh-jobs/runs/${activeRunId}/export?format=csv`} className="jdh-btn-ghost">Export CSV</a>
+                    <a href={`/api/fresh-jobs/runs/${activeRunId}/export?format=json`} className="jdh-btn-ghost">Export JSON</a>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 4 Balanced KPI Cards */}
+            <div className="jdh-kpi-grid">
+              <div className="jdh-kpi">
+                <div className="jdh-kpi-label">Total Fetched</div>
+                <div className="jdh-kpi-value">{liveFetched.toLocaleString()}</div>
+                <div className="jdh-kpi-sub">Across {statList.length || selectedSources.length} sources</div>
+              </div>
+              <div className="jdh-kpi is-indigo">
+                <div className="jdh-kpi-label">In Past {activeRunHours}h</div>
+                <div className="jdh-kpi-value">{liveWithin.toLocaleString()}</div>
+                <div className="jdh-kpi-sub">Freshly posted listings</div>
+              </div>
+              <div className="jdh-kpi is-blue">
+                <div className="jdh-kpi-label">Exact Matches</div>
+                <div className="jdh-kpi-value">{matchedResults.length}</div>
+                <div className="jdh-kpi-sub">{results.length} total role matches</div>
+              </div>
+              <div className="jdh-kpi is-green">
+                <div className="jdh-kpi-label">Small-Scale / Startups</div>
+                <div className="jdh-kpi-value">{smallOrgCount}</div>
+                <div className="jdh-kpi-sub">{allEmailCount} listing{allEmailCount === 1 ? "" : "s"} with email</div>
+              </div>
+            </div>
+
+            {/* Collapsible Source Telemetry */}
+            {statList.length > 0 && (
+              <div>
+                <div className="jdh-telemetry-toggle">
+                  <span className="jdh-preset-caption">Source Telemetry ({statList.filter((s) => s.status === "ok").length}/{statList.length} completed)</span>
+                  <div className="jdh-preset-group">
+                    <button type="button" className="fj-chip-btn" onClick={() => setShowTelemetry((v) => !v)}>
+                      {showTelemetry ? "Hide sources" : "Show sources"}
+                    </button>
+                    {logs.length > 0 && (
+                      <button type="button" className="fj-chip-btn" onClick={() => setShowLogs((v) => !v)}>
+                        {showLogs ? "Hide logs" : `Show logs (${logs.length})`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {showTelemetry && (
+                  <div className="jdh-telemetry-grid">
+                    {statList.map((st) => (
+                      <div key={st.source} className={`jdh-tel-card is-${st.status}`}>
+                        <div className="jdh-tel-top">
+                          <strong>{st.label}</strong>
+                          <span className="jdh-tel-count">
+                            {st.status === "running" ? "..." : st.status === "error" ? "err" : `${st.matched_count} match`}
+                          </span>
+                        </div>
+                        <div className="jdh-tel-meta" title={st.message}>{st.message || st.status}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Segmented Tabs Toolbar */}
+            <div className="jdh-toolbar">
+              <div className="jdh-view-tabs" role="tablist" aria-label="Result view">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === "matched"}
+                  className={`jdh-view-tab ${viewMode === "matched" ? "is-active" : ""}`}
+                  onClick={() => setViewMode("matched")}
+                >
+                  Exact Matches
+                  <span className="jdh-tab-count">{matchedResults.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === "all"}
+                  className={`jdh-view-tab ${viewMode === "all" ? "is-active" : ""}`}
+                  onClick={() => setViewMode("all")}
+                >
+                  All Role Matches
+                  <span className="jdh-tab-count">{results.length}</span>
+                </button>
+              </div>
+
+              <div className="jdh-hero-actions">
+                {visibleUniqueEmails.length > 0 && (
+                  <>
+                    <button type="button" className="jdh-btn-ghost" onClick={() => void handleCopyEmails(visibleUniqueEmails)}>
+                      Copy {visibleUniqueEmails.length} email{visibleUniqueEmails.length === 1 ? "" : "s"}
+                    </button>
+                    <button
+                      type="button"
+                      className="jdh-btn-success"
+                      onClick={() => handleAddEmailsToRecipients(visibleUniqueEmails, "All visible emails")}
+                    >
+                      + Add {visibleUniqueEmails.length} to Recipients
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Aligned Filter Bar */}
+            <div className="jdh-filter-bar">
+              <input
+                type="text"
+                className="jdh-filter-search"
+                value={filterQuery}
+                onChange={(e) => setFilterQuery(e.target.value)}
+                placeholder="Search by role, company, location, skill, or email..."
+              />
+              <select value={filterSource} onChange={(e) => setFilterSource(e.target.value)} className="jdh-filter-select">
+                <option value="all">All sources</option>
+                {sources.map((s) => (
+                  <option key={s.id} value={s.id}>{s.label}</option>
+                ))}
+              </select>
+              <select value={filterSize} onChange={(e) => setFilterSize(e.target.value)} className="jdh-filter-select">
+                <option value="all">All org sizes</option>
+                <option value="small">Small-scale / Startup ({smallOrgCount})</option>
+                <option value="unknown">Size unspecified</option>
+                <option value="mid-size">Mid-size</option>
+                <option value="enterprise">Enterprise</option>
+              </select>
+              <button
+                type="button"
+                className={`jdh-btn-ghost ${filterRemoteOnly ? "is-active" : ""}`}
+                onClick={() => setFilterRemoteOnly((v) => !v)}
+              >
+                Remote only
+              </button>
+              {allEmailCount > 0 && (
+                <button
+                  type="button"
+                  className={`jdh-btn-ghost ${filterEmailOnly ? "is-active" : ""}`}
+                  onClick={() => {
+                    const next = !filterEmailOnly;
+                    setFilterEmailOnly(next);
+                    if (next && viewMode === "matched" && matchedEmailCount === 0) setViewMode("all");
+                  }}
+                >
+                  {emailCount > 0 ? `With email (${emailCount})` : `With email (${allEmailCount} in All)`}
+                </button>
+              )}
+            </div>
+
+            {/* Results Table */}
+            {filteredResults.length === 0 ? (
+              <div className="jobs-empty" style={{ marginTop: 16, padding: "36px 20px" }}>
+                <strong>
+                  {isRunning
+                    ? "Scanning live sources for matching roles..."
+                    : viewMode === "matched" && results.length > 0
+                      ? `0 exact matches — ${results.length} matching role${results.length === 1 ? "" : "s"} found in window`
+                      : "No matching roles found"}
+                </strong>
+                <span>
+                  {isRunning
+                    ? "Matches appear live as each API and startup board responds."
+                    : viewMode === "matched" && results.length > 0
+                      ? "Switch to All Role Matches to inspect roles filtered by experience, location, or org size."
+                      : "Try increasing Lookback Hours, clearing Location, or selecting more sources."}
+                </span>
+                {!isRunning && viewMode === "matched" && results.length > 0 && (
+                  <button type="button" className="jdh-btn-ghost" style={{ marginTop: 10 }} onClick={() => setViewMode("all")}>
+                    View All {results.length} Role Matches
+                  </button>
+                )}
+              </div>
             ) : (
-              <div className="job-list">
-                {sources.map((source) => (
-                  <article className="job-entry" key={source.id}>
-                    <div className="job-entry-top">
-                      <strong>{source.company?.name || "Company"}</strong>
-                      <button className="text-button" type="button" onClick={() => void removeSource(source.id)}>Remove</button>
-                    </div>
-                    <span>{JOB_DISCOVERY_CONNECTORS.find((item) => item.id === source.connector)?.label} · {source.company?.category ? JOB_COMPANY_CATEGORIES.find((item) => item.id === source.company?.category)?.label : "Uncategorized"}</span>
-                    <small>{source.company?.domain} · Last checked {source.last_synced_at ? new Date(source.last_synced_at).toLocaleString() : "not yet"}</small>
-                    {source.connector === "phonepe" && <small>PhonePe does not supply original posting dates. Enable “Include unknown posting dates” to see these openings.</small>}
-                  </article>
+              <div className="jdh-table-wrap">
+                <table className="jdh-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: "31%" }}>Role &amp; Skills</th>
+                      <th style={{ width: "16%" }}>Company</th>
+                      <th style={{ width: "13%" }}>Experience</th>
+                      <th style={{ width: "14%" }}>Location &amp; Age</th>
+                      <th style={{ width: "10%" }}>Source</th>
+                      <th style={{ width: "16%" }}>Apply / Contact</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredResults.map((job) => {
+                      const visited = visitedUrls.has(job.apply_url);
+                      const wdLink = isWorkdayLink(job.apply_url);
+                      const isMatched = job.is_matched !== false;
+                      return (
+                        <tr key={job.job_key} className={!isMatched ? "is-excluded" : undefined}>
+                          <td>
+                            <div className="jdh-role-title">{job.title}</div>
+                            <div className="jdh-role-meta">
+                              <span className={`jdh-score-pill ${scoreTier(job.match_score)}`}>{job.match_score}% match</span>
+                              {job.salary && <span>{job.salary}</span>}
+                              {viewMode === "all" && (
+                                <span className={isMatched ? "li-badge-found" : "li-badge-skip"}>
+                                  {isMatched ? "Matched" : "Filtered Out"}
+                                </span>
+                              )}
+                            </div>
+                            {!isMatched && job.unmatched_reasons && job.unmatched_reasons.length > 0 && (
+                              <div className="jdh-reason-strip">{job.unmatched_reasons.join(" · ")}</div>
+                            )}
+                            {job.matching_skills.length > 0 && (
+                              <div className="fj-skill-row" style={{ marginTop: 6 }}>
+                                {job.matching_skills.slice(0, 5).map((sk) => (
+                                  <span className="fj-skill-tag" key={sk}>{sk}</span>
+                                ))}
+                                {job.matching_skills.length > 5 && (
+                                  <span className="fj-skill-tag" style={{ background: "#f1f5f9", color: "#475569" }}>
+                                    +{job.matching_skills.length - 5}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 700, color: "#0f172a", marginBottom: 5 }}>{job.company}</div>
+                            <span className={`fj-size-badge is-${job.org_size}`} title={job.org_size_reason}>
+                              {orgSizeLabel(job.org_size)}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`fj-exp-badge is-${job.experience_match_status}`}>
+                              {job.experience_required}
+                            </span>
+                            <div className="field-caption" style={{ marginTop: 4, textTransform: "capitalize" }}>
+                              {job.experience_match_status}
+                            </div>
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 600, color: "#1e293b" }}>{job.location || job.workplace_type}</div>
+                            <div className="field-caption" style={{ marginTop: 4 }}>
+                              {job.workplace_type} · {formatAge(job.age_hours)}
+                            </div>
+                          </td>
+                          <td>
+                            <span className="jdh-source-pill">{job.source_label || job.source}</span>
+                          </td>
+                          <td>
+                            <div className="jdh-actions-cell">
+                              <div className="jdh-action-row">
+                                <a
+                                  href={job.apply_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className={`jdh-apply-btn ${visited ? "is-visited" : ""}`}
+                                  onClick={() => markVisited(job.apply_url)}
+                                >
+                                  {visited ? "Visited ↗" : "Apply ↗"}
+                                </a>
+                                {wdLink && (
+                                  <Link
+                                    href={`/workday?url=${encodeURIComponent(job.apply_url)}&title=${encodeURIComponent(job.title)}&company=${encodeURIComponent(job.company)}`}
+                                    className="jdh-btn-ghost"
+                                    style={{ height: 30, padding: "0 9px", fontSize: 11 }}
+                                  >
+                                    Workday
+                                  </Link>
+                                )}
+                              </div>
+                              {job.emails && job.emails.length > 0 && job.emails.map((email) => {
+                                const isAdded = recipientSet.has(email.toLowerCase());
+                                return (
+                                  <div key={email} className="jdh-email-card">
+                                    <a
+                                      href={`mailto:${email}?subject=${encodeURIComponent(`Application for ${job.title}`)}`}
+                                      className="jdh-email-link"
+                                    >
+                                      {email}
+                                    </a>
+                                    <button
+                                      type="button"
+                                      className={`jdh-recip-btn ${isAdded ? "is-added" : ""}`}
+                                      onClick={() => handleAddEmailsToRecipients([email], email)}
+                                    >
+                                      {isAdded ? "Added ✓" : "+ Add"}
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Collapsible Log Console */}
+            {showLogs && logs.length > 0 && (
+              <div ref={logBoxRef} className="li-log-console" style={{ marginTop: 14 }}>
+                {logs.map((entry, idx) => (
+                  <div className="li-log-line" key={`${entry.timestamp}-${idx}`}>
+                    <span className="li-log-time">{formatTime(entry.timestamp)}</span>
+                    <span className={`li-log-msg ${entry.level}`}>{entry.message}</span>
+                  </div>
                 ))}
               </div>
             )}
-            <div className="job-list">
-              <strong>Search providers</strong>
-              {providers.map((provider) => (
-                <article className="job-entry" key={provider.id}>
-                  <div className="job-entry-top">
-                    <strong>{provider.label}</strong>
-                    <span className={provider.configured ? "discovery-new-badge" : "discovery-unknown-badge"}>
-                      {provider.configured ? "Available" : "Needs setup"}
-                    </span>
-                  </div>
-                  <small>{provider.note || (provider.configured ? "Credentials are configured on the server." : "Add the provider credentials to server environment variables.")}</small>
-                </article>
-              ))}
-            </div>
-            <div className="discovery-career-directory">
-              <strong>Other requested career pages</strong>
-              <span>These companies do not currently expose a verified public feed in this app. Open their official pages or provide a documented public API/ATS board ID to enable automatic sync.</span>
-              {CAREER_PAGES.map((page) => (
-                <article className="job-entry" key={page.company}>
-                  <div className="job-entry-top">
-                    <strong>{page.company}</strong>
-                    <a href={page.url} target="_blank" rel="noreferrer">Open careers</a>
-                  </div>
-                  <small>Career page link · feed not connected</small>
-                </article>
-              ))}
-            </div>
-            {syncResult?.results.map((result) => (
-              <p className={result.warning ? "reply-global-error" : "field-help"} key={`${result.company}-${result.connector}`}>
-                {result.company}: {result.warning || `${result.fetched} active jobs, ${result.newCount} new${result.closedCount ? `, ${result.closedCount} closed` : ""}`}
-              </p>
-            ))}
           </section>
-        </section>
+        )}
 
-        <section className="feature-card discovery-filters" aria-label="Filter discovered jobs">
-          <div className="feature-heading">
-            <div><p className="eyebrow">FILTERS</p><h2>Refine your results</h2></div>
-            <span className="feature-count">{filteredJobs.length} jobs</span>
-          </div>
-          <div className="discovery-form-grid">
-            <label className="form-field">
-              <span className="field-heading"><span>Posting date</span></span>
-              <select value={dateFilter} onChange={(event) => setDateFilter(event.target.value as DateFilter)}>
-                {DATE_FILTERS.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}
-              </select>
-            </label>
-            <label className="form-field">
-              <span className="field-heading"><span>Job category</span></span>
-              <select value={roleFilter} onChange={(event) => setRoleFilter(event.target.value as DiscoveredJobCategory | "all")}>
-                <option value="all">All jobs</option>
-                <option value="sde1">SDE / Software Engineer</option>
-                <option value="data-engineer">Data Engineer</option>
-                <option value="ai-ml">AI / ML</option>
-                <option value="other">Other roles</option>
-              </select>
-            </label>
-            <label className="form-field">
-              <span className="field-heading"><span>Company category</span></span>
-              <select value={companyCategoryFilter} onChange={(event) => setCompanyCategoryFilter(event.target.value as JobCompanyCategory | "all")}>
-                <option value="all">All company categories</option>
-                {JOB_COMPANY_CATEGORIES.map((category) => <option value={category.id} key={category.id}>{category.label}</option>)}
-              </select>
-            </label>
-          </div>
-          <div className="discovery-locations">
-            <strong>Locations</strong>
-            <div className="discovery-location-options">
-              {LOCATIONS.map((location) => (
-                <label key={location}>
-                  <input type="checkbox" checked={selectedLocations.includes(location)} onChange={() => toggleLocation(location)} />
-                  {location}
-                </label>
-              ))}
+        {/* Balanced Horizontal Scan History Card */}
+        <section className="jdh-card">
+          <div className="jdh-card-head" style={{ marginBottom: runs.length ? 14 : 0 }}>
+            <div>
+              <p className="jdh-card-eyebrow">Local SQLite Storage</p>
+              <h2>Scan History</h2>
             </div>
+            <span className="jdh-summary-tag">{runs.length} saved run{runs.length === 1 ? "" : "s"}</span>
           </div>
-          <div className="discovery-locations">
-            <div className="discovery-location-options">
-              <label><input type="checkbox" checked={showAppliedJobs} onChange={(event) => setShowAppliedJobs(event.target.checked)} /> Show applied jobs</label>
-              <label><input type="checkbox" checked={includeUnknownDates} onChange={(event) => setIncludeUnknownDates(event.target.checked)} /> Include unknown posting dates (PhonePe listings are included)</label>
-              <label><input type="checkbox" checked={includeUnspecifiedExperience} onChange={(event) => setIncludeUnspecifiedExperience(event.target.checked)} /> Include experience not specified</label>
-              <label><input type="checkbox" checked={includeOverTwoYears} onChange={(event) => setIncludeOverTwoYears(event.target.checked)} /> Include jobs explicitly requiring over 2 years</label>
-            </div>
-          </div>
-        </section>
-
-        <section className="feature-card discovery-results">
-          <div className="feature-heading">
-            <div><p className="eyebrow">MATCHED OPPORTUNITIES</p><h2>Open jobs</h2></div>
-            <span className="feature-count">Sorted by skill match</span>
-          </div>
-          <p className="field-help">
-            SDE and Data Engineering match scores use configured skill lists, not the contents of your private resume files. AI/ML and other roles are shown without a score; outreach is available only when a matching role resume is configured.
-          </p>
-          {filteredJobs.length === 0 ? (
-            <div className="jobs-empty">
-              <strong>{jobs.length === 0 ? "No jobs discovered yet" : "No jobs match these filters"}</strong>
-              <span>{jobs.length === 0 ? "Configure provider credentials or a public ATS board, then refresh jobs." : "Try a wider date range, more locations, or include unknown posting dates."}</span>
+          {runs.length === 0 ? (
+            <div className="jobs-empty" style={{ marginTop: 10 }}>
+              <strong>No saved scans yet</strong>
+              <span>Run your first scan above — every result is stored locally so you can revisit or export anytime.</span>
             </div>
           ) : (
-            <div className="job-list discovery-job-list">
-              {filteredJobs.map((job) => {
-                const jobCategory = job.job_category || "other";
-                const resumeRoleId = resumeRole[jobCategory];
-                const resume = resumes.find((item) => item.role === resumeRoleId);
-                const newlyDiscovered = isWithinRange(job.first_discovered_at, 24);
-                const companyCategory = JOB_COMPANY_CATEGORIES.find((item) => item.id === job.company_category)?.label || "Unclassified";
-                const sourceLabel = providers.find((provider) => provider.id === job.source_platform)?.label
-                  || JOB_DISCOVERY_CONNECTORS.find((connector) => connector.id === job.source_platform)?.label
-                  || job.source_platform;
-                const skillProfile = RESUME_SKILL_PROFILES[jobCategory];
-                const categoryLabel = jobCategory === "sde1"
-                  ? "SDE / Software"
-                  : jobCategory === "data-engineer"
-                    ? "Data Engineering"
-                    : jobCategory === "ai-ml"
-                      ? "AI / ML"
-                      : "Other role";
-                const canStartOutreach = Boolean(resumeRoleId && resume);
-                return (
-                  <article className="job-entry discovery-job" key={job.id}>
-                    <div className="job-entry-top">
-                      <div className="discovery-badges">
-                        <span className={`role-pill ${jobCategory}`}>{categoryLabel}</span>
-                        {newlyDiscovered && <span className="discovery-new-badge">Newly discovered</span>}
-                        {!job.posted_at && <span className="discovery-unknown-badge">Posting date unknown</span>}
-                        {job.applied_at && <span className="discovery-applied-badge">Applied</span>}
-                      </div>
-                      <strong className="discovery-score">
-                        {skillProfile.skills.length > 0 ? `${job.match_score}% match` : "Match unavailable"}
-                      </strong>
+            <div className="jdh-history-grid">
+              {runs.map((r) => (
+                <div
+                  key={r.run_id}
+                  className={`jdh-history-card ${activeRunId === r.run_id ? "is-selected" : ""}`}
+                  onClick={() => void handleLoadRun(r.run_id)}
+                >
+                  <div>
+                    <div className="jdh-history-top">
+                      <strong>{r.role}</strong>
+                      <span className="jdh-score-pill is-mid">{r.matched_count} matched</span>
                     </div>
-                    <h3>{job.title}</h3>
-                    <p className="job-company">{job.company_name} · {companyCategory}</p>
-                    <div className="discovery-job-meta">
-                      <span>{[job.city, job.state, job.country].filter(Boolean).join(", ") || "Location not specified"}</span>
-                      <span>{job.work_mode === "unknown" ? "Work mode not specified" : job.work_mode}</span>
-                      <span>{experienceLabel(job)}</span>
-                      <span>{timeSince(job.posted_at)}</span>
-                      {job.last_updated_at && <span>Updated {new Date(job.last_updated_at).toLocaleDateString()}</span>}
+                    <div className="jdh-history-meta" style={{ marginTop: 4 }}>
+                      {r.min_experience}–{r.max_experience} yrs · Past {r.hours}h · {r.small_orgs_only ? "Small-scale" : "All sizes"}
                     </div>
-                    {job.external_job_id && <p className="field-help">Requisition ID: {job.external_job_id}</p>}
-                    {job.employment_type && <p className="field-help">Employment: {job.employment_type}</p>}
-                    <p className="field-help">Source: {sourceLabel} · First discovered {new Date(job.first_discovered_at).toLocaleString()}</p>
-                    <div className="discovery-skills">
-                      <div><strong>Matching skills</strong><span>{skillProfile.skills.length === 0 ? "No role skill profile configured." : job.matching_skills.length ? job.matching_skills.join(", ") : "No configured skills found in description."}</span></div>
-                      <div><strong>Skills not found</strong><span>{skillProfile.skills.length === 0 ? "Not scored." : job.missing_skills.join(", ") || "All listed profile skills found."}</span></div>
+                    <div className="jdh-history-meta">{formatDateShort(r.started_at)}</div>
+                  </div>
+                  <div className="jdh-history-actions" onClick={(e) => e.stopPropagation()}>
+                    <div className="jdh-preset-group">
+                      <a href={`/api/fresh-jobs/runs/${r.run_id}/export?format=csv`} className="li-export-link">CSV</a>
+                      <a href={`/api/fresh-jobs/runs/${r.run_id}/export?format=json`} className="li-export-link">JSON</a>
                     </div>
-                    <p className="field-help">Recommended resume: {job.resume_recommendation || "No role-specific resume"}</p>
-                    <details className="job-post-text">
-                      <summary>View job description</summary>
-                      <p>{job.description || "No description provided by the source."}</p>
-                    </details>
-                    <div className="discovery-job-actions">
-                      <a className="add-lead-button" href={job.original_url} target="_blank" rel="noreferrer">Original posting</a>
-                      <a className="add-lead-button" href={job.application_url} target="_blank" rel="noreferrer">Apply</a>
-                      <button
-                        className="add-lead-button"
-                        type="button"
-                        disabled={updatingAppliedJobId === job.id}
-                        onClick={() => void setApplied(job, !job.applied_at)}
-                      >
-                        {updatingAppliedJobId === job.id ? "Updating..." : job.applied_at ? "Undo applied" : "Mark applied"}
-                      </button>
-                      <button
-                        className="primary-button"
-                        type="button"
-                        disabled={!canStartOutreach || outreachJobId === job.id}
-                        title={!resumeRoleId
-                          ? "This posting does not match an available role-specific resume."
-                          : !resume ? "Upload the matching role resume before starting outreach." : undefined}
-                        onClick={() => void startOutreach(job)}
-                      >
-                        {outreachJobId === job.id ? "Preparing..." : "Find referral contacts"}
-                      </button>
-                      {!resumeRoleId
-                        ? <span className="field-help">No matching resume type is assigned to this job category.</span>
-                        : !resume && <span className="field-help">Upload the {skillProfile.label} to start outreach.</span>}
-                    </div>
-                  </article>
-                );
-              })}
+                    <button type="button" className="li-delete-btn" onClick={() => void handleDeleteRun(r.run_id)}>Delete</button>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </section>

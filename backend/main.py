@@ -16,27 +16,81 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 
 from models import (
+    CandidateProfile,
     ContactResult,
+    FreshJobResult,
+    FreshJobRunDetail,
+    FreshJobRunSummary,
+    FreshJobSearchRequest,
+    FreshJobSourceInfo,
+    FreshJobSourceStat,
+    HiringPostResult,
     JobActionResponse,
+    JobScrapeRequest,
+    LogEntry,
     LoginActionResponse,
+    MatchedJobResult,
+    PostScrapeRequest,
+    QAEntry,
     RunDetail,
     RunSummary,
+    SavedHiringPost,
+    SavedMatchedJob,
     ScrapeRequest,
     SessionStatus,
     StartScrapeResponse,
+    VisitedLinkRequest,
+    WorkdayAppUpdateRequest,
+    WorkdayApplicationDetail,
+    WorkdayApplicationSummary,
+    WorkdayStartRequest,
 )
-from scraper import BrowserManager, run_linkedin_scrape
+from scraper import BrowserManager, run_linkedin_job_scrape, run_linkedin_post_scrape, run_linkedin_scrape
+from workday_automator import WorkdayBrowserManager, is_workday_url, run_workday_autofill
+from fresh_jobs_scraper import list_fresh_job_sources, run_fresh_jobs_scan
 from storage import (
     append_log,
+    create_fresh_job_run,
     create_run,
+    create_workday_app,
+    delete_fresh_job_run,
+    delete_qa_entry,
     delete_run,
+    delete_saved_job,
+    delete_saved_post,
+    delete_workday_app,
+    export_fresh_job_run_csv,
+    export_fresh_job_run_json,
     export_run_csv,
     export_run_json,
+    export_saved_jobs_csv,
+    export_saved_jobs_json,
+    export_saved_posts_csv,
+    export_saved_posts_json,
+    find_existing_workday_app,
+    get_candidate_profile,
+    get_fresh_job_run,
     get_run,
+    get_workday_app,
     init_db,
+    list_candidate_profiles,
+    list_fresh_job_runs,
+    list_qa_memory,
     list_runs,
+    list_saved_jobs,
+    list_saved_posts,
+    list_visited_links,
+    list_workday_apps,
+    mark_link_visited,
+    update_fresh_job_run,
     update_run,
+    update_workday_app,
+    upsert_candidate_profile,
     upsert_contact,
+    upsert_fresh_job_result,
+    upsert_job_result,
+    upsert_post_result,
+    upsert_qa_entry,
     utc_now_iso,
 )
 
@@ -44,7 +98,8 @@ from storage import (
 @dataclass
 class ActiveJob:
     job_id: str
-    request: ScrapeRequest
+    request: ScrapeRequest | PostScrapeRequest | JobScrapeRequest
+    mode: Literal["people", "posts", "jobs"] = "people"
     status: Literal["running", "paused_login", "completed", "stopped", "error"] = "running"
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     resume_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -72,8 +127,41 @@ class ActiveJob:
 
 
 browser_manager = BrowserManager()
+workday_browser_manager = WorkdayBrowserManager()
 active_jobs: dict[str, ActiveJob] = {}
 current_job_id: Optional[str] = None
+active_workday_jobs: dict[str, "ActiveWorkdayJob"] = {}
+
+
+@dataclass
+class ActiveWorkdayJob:
+    app_id: str
+    request: WorkdayStartRequest
+    status: str = "running"
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    resume_event: asyncio.Event = field(default_factory=asyncio.Event)
+    subscribers: list[asyncio.Queue[Optional[dict[str, Any]]]] = field(default_factory=list)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    logs: list[LogEntry] = field(default_factory=list)
+    task: Optional[asyncio.Task[None]] = None
+    finished: bool = False
+
+    def publish(self, event_name: str, data: dict[str, Any]) -> None:
+        envelope = {"event": event_name, "data": data}
+        self.history.append(envelope)
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(envelope)
+            except asyncio.QueueFull:
+                pass
+
+    def close_streams(self) -> None:
+        self.finished = True
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
 
 
 def _format_sse(event_name: str, data: dict[str, Any]) -> str:
@@ -103,6 +191,7 @@ async def lifespan(_app: FastAPI):
             if running.task and not running.task.done():
                 running.task.cancel()
         await browser_manager.shutdown()
+        await workday_browser_manager.shutdown()
 
 
 app = FastAPI(
@@ -313,9 +402,379 @@ async def start_scrape(payload: ScrapeRequest) -> StartScrapeResponse:
 
     return StartScrapeResponse(
         job_id=job_id,
+        mode="people",
         status="running",
         query=payload.query,
         max_profiles=payload.max_profiles,
+        min_delay=payload.min_delay,
+        max_delay=payload.max_delay,
+        started_at=started_at,
+    )
+
+
+async def _execute_post_job(job: ActiveJob) -> None:
+    global current_job_id
+    job_id = job.job_id
+    req = job.request
+    assert isinstance(req, PostScrapeRequest)
+
+    async def on_log(level: str, message: str) -> None:
+        ts = utc_now_iso()
+        append_log(job_id, level, message, ts)
+        job.publish("log", {"level": level, "message": message, "timestamp": ts})
+
+    async def on_progress(
+        checked_count: int,
+        found_count: int,
+        total_collected: int,
+        max_posts: int,
+        phase: str,
+    ) -> None:
+        update_run(
+            job_id,
+            status=job.status,
+            checked_count=checked_count,
+            found_count=found_count,
+            total_collected=total_collected,
+        )
+        job.publish(
+            "progress",
+            {
+                "checked_count": checked_count,
+                "found_count": found_count,
+                "total_collected": total_collected,
+                "max_profiles": max_posts,
+                "phase": phase,
+                "status": job.status,
+            },
+        )
+
+    async def on_post_result(post: HiringPostResult) -> None:
+        upsert_post_result(job_id, post)
+        job.publish("post_result", post.model_dump())
+
+    async def on_login_required(reason: str) -> None:
+        job.status = "paused_login"
+        update_run(job_id, status="paused_login")
+        job.publish(
+            "login_required",
+            {
+                "job_id": job_id,
+                "status": "paused_login",
+                "reason": reason,
+                "timestamp": utc_now_iso(),
+            },
+        )
+
+    try:
+        summary = await run_linkedin_post_scrape(
+            browser_manager=browser_manager,
+            query=req.query,
+            max_posts=req.max_posts,
+            date_posted=req.date_posted,
+            sort_by=req.sort_by,
+            include_hiring_keyword=req.include_hiring_keyword,
+            only_hiring=req.only_hiring,
+            min_delay=req.min_delay,
+            max_delay=req.max_delay,
+            stop_event=job.stop_event,
+            resume_event=job.resume_event,
+            on_log=on_log,
+            on_progress=on_progress,
+            on_post_result=on_post_result,
+            on_login_required=on_login_required,
+        )
+        final_status = summary["status"]
+        job.status = final_status
+        finished_at = utc_now_iso()
+        update_run(
+            job_id,
+            status=final_status,
+            checked_count=summary["checked_count"],
+            found_count=summary["found_count"],
+            total_collected=summary["total_collected"],
+            finished_at=finished_at,
+        )
+        final_msg = (
+            f"Post search stopped. Scanned {summary['checked_count']} post(s), kept {summary['total_collected']} ({summary['found_count']} with email/apply link)."
+            if final_status == "stopped"
+            else f"Post search complete! Scanned {summary['checked_count']} post(s), kept {summary['total_collected']} ({summary['found_count']} with email/apply link)."
+        )
+        await on_log("warn" if final_status == "stopped" else "success", final_msg)
+        job.publish(
+            "done",
+            {
+                "job_id": job_id,
+                "mode": "posts",
+                "status": final_status,
+                "checked_count": summary["checked_count"],
+                "found_count": summary["found_count"],
+                "total_collected": summary["total_collected"],
+                "finished_at": finished_at,
+                "message": final_msg,
+            },
+        )
+    except asyncio.CancelledError:
+        finished_at = utc_now_iso()
+        job.status = "stopped"
+        update_run(job_id, status="stopped", finished_at=finished_at)
+        job.publish(
+            "done",
+            {
+                "job_id": job_id,
+                "mode": "posts",
+                "status": "stopped",
+                "finished_at": finished_at,
+                "message": "Post search cancelled.",
+            },
+        )
+    except Exception as exc:
+        finished_at = utc_now_iso()
+        err_msg = str(exc)
+        job.status = "error"
+        update_run(job_id, status="error", finished_at=finished_at, error_message=err_msg)
+        await on_log("error", f"Unexpected post search error: {err_msg}")
+        job.publish(
+            "done",
+            {
+                "job_id": job_id,
+                "mode": "posts",
+                "status": "error",
+                "finished_at": finished_at,
+                "error_message": err_msg,
+                "message": f"Post search failed: {err_msg}",
+            },
+        )
+    finally:
+        job.close_streams()
+        if current_job_id == job_id:
+            current_job_id = None
+
+
+@app.post("/api/scrape/posts/start", response_model=StartScrapeResponse)
+async def start_post_scrape(payload: PostScrapeRequest) -> StartScrapeResponse:
+    global current_job_id
+    running = _get_running_job()
+    if running:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Another job ({running.job_id[:8]}) is currently active. Stop it before starting a new search.",
+        )
+
+    job_id = uuid.uuid4().hex
+    started_at = utc_now_iso()
+    create_run(
+        job_id=job_id,
+        mode="posts",
+        query=payload.query,
+        max_profiles=payload.max_posts,
+        min_delay=payload.min_delay,
+        max_delay=payload.max_delay,
+        started_at=started_at,
+    )
+
+    job = ActiveJob(job_id=job_id, request=payload, mode="posts")
+    active_jobs[job_id] = job
+    current_job_id = job_id
+    job.task = asyncio.create_task(_execute_post_job(job))
+
+    return StartScrapeResponse(
+        job_id=job_id,
+        mode="posts",
+        status="running",
+        query=payload.query,
+        max_profiles=payload.max_posts,
+        min_delay=payload.min_delay,
+        max_delay=payload.max_delay,
+        started_at=started_at,
+    )
+
+
+async def _execute_job_scan_task(job: ActiveJob) -> None:
+    global current_job_id
+    job_id = job.job_id
+    req = job.request
+    assert isinstance(req, JobScrapeRequest)
+
+    async def on_log(level: str, message: str) -> None:
+        ts = utc_now_iso()
+        append_log(job_id, level, message, ts)
+        job.publish("log", {"level": level, "message": message, "timestamp": ts})
+
+    async def on_progress(
+        checked_count: int,
+        found_count: int,
+        total_collected: int,
+        max_jobs: int,
+        phase: str,
+    ) -> None:
+        update_run(
+            job_id,
+            status=job.status,
+            checked_count=checked_count,
+            found_count=found_count,
+            total_collected=total_collected,
+        )
+        job.publish(
+            "progress",
+            {
+                "checked_count": checked_count,
+                "found_count": found_count,
+                "total_collected": total_collected,
+                "max_profiles": max_jobs,
+                "phase": phase,
+                "status": job.status,
+            },
+        )
+
+    async def on_job_result(matched_job: MatchedJobResult) -> None:
+        upsert_job_result(job_id, matched_job)
+        job.publish("job_result", matched_job.model_dump())
+
+    async def on_login_required(reason: str) -> None:
+        job.status = "paused_login"
+        update_run(job_id, status="paused_login")
+        job.publish(
+            "login_required",
+            {
+                "job_id": job_id,
+                "status": "paused_login",
+                "reason": reason,
+                "timestamp": utc_now_iso(),
+            },
+        )
+
+    try:
+        summary = await run_linkedin_job_scrape(
+            browser_manager=browser_manager,
+            query=req.query,
+            max_jobs=req.max_jobs,
+            location=req.location,
+            company=req.company,
+            date_posted=req.date_posted,
+            experience_levels=req.experience_levels,
+            job_types=req.job_types,
+            workplace_types=req.workplace_types,
+            easy_apply_only=req.easy_apply_only,
+            under_10_applicants=req.under_10_applicants,
+            sort_by=req.sort_by,
+            candidate_years=req.candidate_years,
+            candidate_skills=req.candidate_skills,
+            resume_text=req.resume_text,
+            experience_filter_mode=req.experience_filter_mode,
+            strict_title_match=req.strict_title_match,
+            small_orgs_priority=req.small_orgs_priority,
+            small_orgs_only=req.small_orgs_only,
+            min_match_score=req.min_match_score,
+            min_delay=req.min_delay,
+            max_delay=req.max_delay,
+            stop_event=job.stop_event,
+            resume_event=job.resume_event,
+            on_log=on_log,
+            on_progress=on_progress,
+            on_job_result=on_job_result,
+            on_login_required=on_login_required,
+        )
+        final_status = summary["status"]
+        job.status = final_status
+        finished_at = utc_now_iso()
+        update_run(
+            job_id,
+            status=final_status,
+            checked_count=summary["checked_count"],
+            found_count=summary["found_count"],
+            total_collected=summary["total_collected"],
+            finished_at=finished_at,
+        )
+        final_msg = (
+            f"Job scan stopped. Checked {summary['checked_count']} job(s), matched {summary['total_collected']} ({summary['found_count']} with hiring team/email)."
+            if final_status == "stopped"
+            else f"Job scan complete! Checked {summary['checked_count']} job(s), matched {summary['total_collected']} ({summary['found_count']} with hiring team/email)."
+        )
+        await on_log("warn" if final_status == "stopped" else "success", final_msg)
+        job.publish(
+            "done",
+            {
+                "job_id": job_id,
+                "mode": "jobs",
+                "status": final_status,
+                "checked_count": summary["checked_count"],
+                "found_count": summary["found_count"],
+                "total_collected": summary["total_collected"],
+                "finished_at": finished_at,
+                "message": final_msg,
+            },
+        )
+    except asyncio.CancelledError:
+        finished_at = utc_now_iso()
+        job.status = "stopped"
+        update_run(job_id, status="stopped", finished_at=finished_at)
+        job.publish(
+            "done",
+            {
+                "job_id": job_id,
+                "mode": "jobs",
+                "status": "stopped",
+                "finished_at": finished_at,
+                "message": "Job scan cancelled.",
+            },
+        )
+    except Exception as exc:
+        finished_at = utc_now_iso()
+        err_msg = str(exc)
+        job.status = "error"
+        update_run(job_id, status="error", finished_at=finished_at, error_message=err_msg)
+        await on_log("error", f"Unexpected job scanner error: {err_msg}")
+        job.publish(
+            "done",
+            {
+                "job_id": job_id,
+                "mode": "jobs",
+                "status": "error",
+                "finished_at": finished_at,
+                "error_message": err_msg,
+                "message": f"Job scan failed: {err_msg}",
+            },
+        )
+    finally:
+        job.close_streams()
+        if current_job_id == job_id:
+            current_job_id = None
+
+
+@app.post("/api/scrape/jobs/start", response_model=StartScrapeResponse)
+async def start_job_scrape(payload: JobScrapeRequest) -> StartScrapeResponse:
+    global current_job_id
+    running = _get_running_job()
+    if running:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Another job ({running.job_id[:8]}) is currently active. Stop it before starting a new search.",
+        )
+
+    job_id = uuid.uuid4().hex
+    started_at = utc_now_iso()
+    create_run(
+        job_id=job_id,
+        mode="jobs",
+        query=payload.query,
+        max_profiles=payload.max_jobs,
+        min_delay=payload.min_delay,
+        max_delay=payload.max_delay,
+        started_at=started_at,
+    )
+
+    job = ActiveJob(job_id=job_id, request=payload, mode="jobs")
+    active_jobs[job_id] = job
+    current_job_id = job_id
+    job.task = asyncio.create_task(_execute_job_scan_task(job))
+
+    return StartScrapeResponse(
+        job_id=job_id,
+        mode="jobs",
+        status="running",
+        query=payload.query,
+        max_profiles=payload.max_jobs,
         min_delay=payload.min_delay,
         max_delay=payload.max_delay,
         started_at=started_at,
@@ -372,8 +831,15 @@ async def stream_scrape(job_id: str):
         async def replay_stored():
             for log in run.logs:
                 yield _format_sse("log", log.model_dump())
-            for r in run.results:
-                yield _format_sse("result", r.model_dump())
+            if run.mode == "jobs":
+                for j in run.job_results:
+                    yield _format_sse("job_result", j.model_dump())
+            elif run.mode == "posts":
+                for p in run.post_results:
+                    yield _format_sse("post_result", p.model_dump())
+            else:
+                for r in run.results:
+                    yield _format_sse("result", r.model_dump())
             yield _format_sse(
                 "progress",
                 {
@@ -389,6 +855,7 @@ async def stream_scrape(job_id: str):
                 "done",
                 {
                     "job_id": run.job_id,
+                    "mode": run.mode,
                     "status": run.status,
                     "checked_count": run.checked_count,
                     "found_count": run.found_count,
@@ -444,6 +911,82 @@ async def stream_scrape(job_id: str):
     )
 
 
+@app.get("/api/posts/visited")
+async def get_visited_links() -> list[dict[str, str]]:
+    return list_visited_links()
+
+
+@app.post("/api/posts/visited")
+async def add_visited_link(payload: VisitedLinkRequest) -> dict[str, str]:
+    return mark_link_visited(payload.url, payload.kind)
+
+
+@app.get("/api/posts/saved", response_model=list[SavedHiringPost])
+async def get_saved_posts(limit: int = Query(default=500, ge=1, le=5000)) -> list[SavedHiringPost]:
+    return list_saved_posts(limit=limit)
+
+
+@app.delete("/api/posts/saved/{post_key}")
+async def remove_saved_post(post_key: str) -> dict[str, Any]:
+    deleted = delete_saved_post(post_key)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Saved post not found.")
+    return {"deleted": True, "post_key": post_key}
+
+
+@app.get("/api/posts/saved/export")
+async def export_saved_posts(
+    format: Literal["csv", "json"] = Query(default="csv"),
+    only_contact: bool = Query(default=False),
+):
+    if format == "csv":
+        filename, content = export_saved_posts_csv(only_with_contact=only_contact)
+        return Response(
+            content=content,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    filename, content = export_saved_posts_json(only_with_contact=only_contact)
+    return Response(
+        content=content,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/jobs/saved", response_model=list[SavedMatchedJob])
+async def get_saved_jobs(limit: int = Query(default=500, ge=1, le=5000)) -> list[SavedMatchedJob]:
+    return list_saved_jobs(limit=limit)
+
+
+@app.delete("/api/jobs/saved/{job_key}")
+async def remove_saved_job(job_key: str) -> dict[str, Any]:
+    deleted = delete_saved_job(job_key)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Saved job not found.")
+    return {"deleted": True, "job_key": job_key}
+
+
+@app.get("/api/jobs/saved/export")
+async def export_saved_jobs(
+    format: Literal["csv", "json"] = Query(default="csv"),
+    only_contact: bool = Query(default=False),
+):
+    if format == "csv":
+        filename, content = export_saved_jobs_csv(only_with_contact=only_contact)
+        return Response(
+            content=content,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    filename, content = export_saved_jobs_json(only_with_contact=only_contact)
+    return Response(
+        content=content,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.get("/api/runs", response_model=list[RunSummary])
 async def get_runs() -> list[RunSummary]:
     return list_runs()
@@ -489,6 +1032,531 @@ async def export_run(
     exported = export_run_json(job_id, only_with_contact=only_contact)
     if not exported:
         raise HTTPException(status_code=404, detail="Run not found.")
+    filename, content = exported
+    return Response(
+        content=content,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Workday Auto-Fill Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/api/workday/profiles", response_model=list[CandidateProfile])
+async def get_workday_profiles() -> list[CandidateProfile]:
+    return list_candidate_profiles()
+
+
+@app.put("/api/workday/profiles/{role}", response_model=CandidateProfile)
+async def save_workday_profile(role: Literal["data-engineer", "sde1", "ai-ml"], payload: CandidateProfile) -> CandidateProfile:
+    if payload.role != role:
+        payload = payload.model_copy(update={"role": role})
+    return upsert_candidate_profile(payload)
+
+
+@app.get("/api/workday/qa", response_model=list[QAEntry])
+async def get_workday_qa(role: Optional[str] = Query(default=None)) -> list[QAEntry]:
+    return list_qa_memory(role=role)
+
+
+@app.post("/api/workday/qa", response_model=QAEntry)
+async def save_workday_qa(payload: QAEntry) -> QAEntry:
+    return upsert_qa_entry(payload)
+
+
+@app.delete("/api/workday/qa/{entry_id}")
+async def remove_workday_qa(entry_id: int) -> dict[str, Any]:
+    deleted = delete_qa_entry(entry_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Q&A entry not found.")
+    return {"deleted": True, "id": entry_id}
+
+
+async def _execute_workday_task(job: ActiveWorkdayJob, profile: CandidateProfile) -> None:
+    app_id = job.app_id
+    req = job.request
+
+    async def on_log(level: str, message: str) -> None:
+        ts = utc_now_iso()
+        entry = LogEntry(level=level if level in ("info", "success", "warn", "error", "skip", "auth") else "info", message=message, timestamp=ts)
+        job.logs.append(entry)
+        update_workday_app(app_id, logs=job.logs)
+        job.publish("log", entry.model_dump())
+
+    async def on_state(state: dict[str, Any]) -> None:
+        job.status = state["status"]
+        filled = state["filled_fields"]
+        review = state["needs_review_fields"]
+        unknown = state["unknown_questions"]
+        warnings = state["warnings"]
+        shot = state.get("screenshot_base64")
+        update_workday_app(
+            app_id,
+            status=job.status,
+            current_step=state["current_step"],
+            filled_fields=filled,
+            needs_review_fields=review,
+            unknown_questions=unknown,
+            warnings=warnings,
+            screenshot_base64=shot,
+        )
+        job.publish(
+            "state",
+            {
+                "app_id": app_id,
+                "status": job.status,
+                "current_step": state["current_step"],
+                "filled_fields": [f.model_dump() for f in filled],
+                "needs_review_fields": [f.model_dump() for f in review],
+                "unknown_questions": [f.model_dump() for f in unknown],
+                "warnings": warnings,
+                "screenshot_base64": shot,
+            },
+        )
+
+    try:
+        summary = await run_workday_autofill(
+            browser_manager=workday_browser_manager,
+            job_url=req.job_url,
+            profile=profile,
+            company=req.company,
+            job_title=req.job_title,
+            resume_path=req.resume_path,
+            resume_file_name=req.resume_file_name,
+            use_ai_drafting=req.use_ai_drafting,
+            stop_event=job.stop_event,
+            resume_event=job.resume_event,
+            on_log=on_log,
+            on_state=on_state,
+        )
+        final_status = summary["status"]
+        job.status = final_status
+        finished_at = utc_now_iso()
+        update_workday_app(
+            app_id,
+            status=final_status,
+            current_step=summary["current_step"],
+            finished_at=finished_at,
+            error_message=summary.get("error_message"),
+        )
+        job.publish("done", {"app_id": app_id, "status": final_status, "current_step": summary["current_step"], "finished_at": finished_at})
+    except Exception as exc:
+        finished_at = utc_now_iso()
+        job.status = "error"
+        update_workday_app(app_id, status="error", error_message=str(exc), finished_at=finished_at)
+        await on_log("error", f"Workday automation failed: {exc}")
+        job.publish("done", {"app_id": app_id, "status": "error", "error_message": str(exc), "finished_at": finished_at})
+    finally:
+        job.close_streams()
+
+
+@app.post("/api/workday/apply/start", response_model=WorkdayApplicationSummary)
+async def start_workday_apply(payload: WorkdayStartRequest) -> WorkdayApplicationSummary:
+    if not is_workday_url(payload.job_url, allow_local_test=payload.allow_local_test):
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a valid Workday portal URL (e.g., https://company.myworkdayjobs.com/...).",
+        )
+    if not payload.allow_duplicate:
+        existing = find_existing_workday_app(payload.job_url)
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail=f"You already have a '{existing.status}' application for this URL ({existing.app_id[:8]}). Enable 'Allow duplicate' to re-run.",
+            )
+    profile = get_candidate_profile(payload.role)
+    if not profile:
+        raise HTTPException(status_code=404, detail=f"No candidate profile found for role '{payload.role}'.")
+
+    app_id = uuid.uuid4().hex
+    summary = create_workday_app(
+        app_id=app_id,
+        job_url=payload.job_url,
+        company=payload.company,
+        job_title=payload.job_title,
+        role=payload.role,
+        resume_file_name=payload.resume_file_name,
+    )
+    job = ActiveWorkdayJob(app_id=app_id, request=payload)
+    active_workday_jobs[app_id] = job
+    job.task = asyncio.create_task(_execute_workday_task(job, profile))
+    return summary
+
+
+@app.post("/api/workday/apply/stop/{app_id}")
+async def stop_workday_apply(app_id: str) -> dict[str, str]:
+    job = active_workday_jobs.get(app_id)
+    if not job or job.finished:
+        existing = get_workday_app(app_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Workday run not found.")
+        return {"app_id": app_id, "status": existing.status}
+    job.stop_event.set()
+    job.resume_event.set()
+    return {"app_id": app_id, "status": "stopping"}
+
+
+@app.post("/api/workday/apply/resume/{app_id}")
+async def resume_workday_apply(app_id: str) -> dict[str, str]:
+    job = active_workday_jobs.get(app_id)
+    if not job or job.finished:
+        raise HTTPException(status_code=404, detail="Active Workday run not found.")
+    job.resume_event.set()
+    job.status = "running"
+    update_workday_app(app_id, status="running")
+    return {"app_id": app_id, "status": "running"}
+
+
+@app.get("/api/workday/apply/stream/{app_id}")
+async def stream_workday_apply(app_id: str):
+    job = active_workday_jobs.get(app_id)
+    if not job:
+        app_detail = get_workday_app(app_id)
+        if not app_detail:
+            raise HTTPException(status_code=404, detail="Workday run not found.")
+
+        async def replay():
+            for log in app_detail.logs:
+                yield _format_sse("log", log.model_dump())
+            yield _format_sse("state", app_detail.model_dump())
+            yield _format_sse("done", {"app_id": app_detail.app_id, "status": app_detail.status, "current_step": app_detail.current_step})
+
+        return StreamingResponse(replay(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+
+    queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=300)
+    history_snapshot = list(job.history)
+    is_finished = job.finished
+    if not is_finished:
+        job.subscribers.append(queue)
+
+    async def gen():
+        try:
+            for item in history_snapshot:
+                yield _format_sse(item["event"], item["data"])
+            if is_finished:
+                return
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    break
+                yield _format_sse(item["event"], item["data"])
+        finally:
+            if queue in job.subscribers:
+                job.subscribers.remove(queue)
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/workday/applications", response_model=list[WorkdayApplicationSummary])
+async def get_workday_applications() -> list[WorkdayApplicationSummary]:
+    return list_workday_apps()
+
+
+@app.get("/api/workday/applications/{app_id}", response_model=WorkdayApplicationDetail)
+async def get_workday_application_detail(app_id: str) -> WorkdayApplicationDetail:
+    detail = get_workday_app(app_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Workday application not found.")
+    return detail
+
+
+@app.patch("/api/workday/applications/{app_id}", response_model=WorkdayApplicationDetail)
+async def patch_workday_application(app_id: str, payload: WorkdayAppUpdateRequest) -> WorkdayApplicationDetail:
+    detail = get_workday_app(app_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Workday application not found.")
+    review = detail.needs_review_fields
+    if payload.approved_field_label:
+        review = [
+            f.model_copy(update={"approved": True}) if f.field_label == payload.approved_field_label else f
+            for f in review
+        ]
+    update_workday_app(
+        app_id,
+        status=payload.status,
+        needs_review_fields=review if payload.approved_field_label else None,
+        finished_at=utc_now_iso() if payload.status == "submitted" else None,
+    )
+    updated = get_workday_app(app_id)
+    assert updated is not None
+    return updated
+
+
+@app.delete("/api/workday/applications/{app_id}")
+async def remove_workday_application(app_id: str) -> dict[str, Any]:
+    job = active_workday_jobs.get(app_id)
+    if job and not job.finished:
+        raise HTTPException(status_code=409, detail="Stop the active run before deleting it.")
+    deleted = delete_workday_app(app_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Workday application not found.")
+    return {"deleted": True, "app_id": app_id}
+
+
+# ---------------------------------------------------------------------------
+# Past 24 Hours Matching Jobs Endpoints
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ActiveFreshJobScan:
+    run_id: str
+    request: FreshJobSearchRequest
+    status: str = "running"
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    subscribers: list[asyncio.Queue[Optional[dict[str, Any]]]] = field(default_factory=list)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    logs: list[LogEntry] = field(default_factory=list)
+    source_stats: dict[str, FreshJobSourceStat] = field(default_factory=dict)
+    task: Optional[asyncio.Task[None]] = None
+    finished: bool = False
+
+    def publish(self, event_name: str, data: dict[str, Any]) -> None:
+        envelope = {"event": event_name, "data": data}
+        self.history.append(envelope)
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(envelope)
+            except asyncio.QueueFull:
+                pass
+
+    def close_streams(self) -> None:
+        self.finished = True
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+
+active_fresh_scans: dict[str, ActiveFreshJobScan] = {}
+
+
+async def _execute_fresh_scan_task(scan: ActiveFreshJobScan) -> None:
+    run_id = scan.run_id
+    req = scan.request
+
+    async def on_log(level: str, message: str) -> None:
+        ts = utc_now_iso()
+        lvl = level if level in ("info", "success", "warn", "error", "skip", "auth") else "info"
+        entry = LogEntry(level=lvl, message=message, timestamp=ts)  # type: ignore[arg-type]
+        scan.logs.append(entry)
+        update_fresh_job_run(run_id, logs=scan.logs)
+        scan.publish("log", entry.model_dump())
+
+    async def on_source_stat(stat: FreshJobSourceStat) -> None:
+        scan.source_stats[stat.source] = stat
+        update_fresh_job_run(run_id, source_stats=list(scan.source_stats.values()))
+        scan.publish("source_stat", stat.model_dump())
+
+    async def on_result(item: FreshJobResult) -> None:
+        upsert_fresh_job_result(run_id, item)
+        scan.publish("result", item.model_dump())
+
+    try:
+        summary = await run_fresh_jobs_scan(
+            role=req.role,
+            min_experience=req.min_experience,
+            max_experience=req.max_experience,
+            hours=req.hours,
+            location=req.location,
+            include_remote_global=req.include_remote_global,
+            strict_title_match=req.strict_title_match,
+            exp_mode=req.exp_mode,
+            small_orgs_only=req.small_orgs_only,
+            sources=req.sources,
+            skills=req.skills,
+            stop_event=scan.stop_event,
+            on_log=on_log,
+            on_source_stat=on_source_stat,
+            on_result=on_result,
+        )
+        final_status = summary["status"]
+        scan.status = final_status
+        finished_at = utc_now_iso()
+        update_fresh_job_run(
+            run_id,
+            status=final_status,
+            total_fetched=summary["total_fetched"],
+            within_hours_count=summary["within_hours_count"],
+            matched_count=summary["matched_count"],
+            small_org_count=summary["small_org_count"],
+            source_stats=summary["source_stats"],
+            finished_at=finished_at,
+        )
+        scan.publish(
+            "done",
+            {
+                "run_id": run_id,
+                "status": final_status,
+                "total_fetched": summary["total_fetched"],
+                "within_hours_count": summary["within_hours_count"],
+                "matched_count": summary["matched_count"],
+                "small_org_count": summary["small_org_count"],
+                "finished_at": finished_at,
+            },
+        )
+    except Exception as exc:
+        finished_at = utc_now_iso()
+        scan.status = "error"
+        update_fresh_job_run(run_id, status="error", error_message=str(exc), finished_at=finished_at)
+        await on_log("error", f"Fresh jobs scan failed: {exc}")
+        scan.publish("done", {"run_id": run_id, "status": "error", "error_message": str(exc), "finished_at": finished_at})
+    finally:
+        scan.close_streams()
+
+
+@app.get("/api/fresh-jobs/sources", response_model=list[FreshJobSourceInfo])
+async def get_fresh_job_sources() -> list[FreshJobSourceInfo]:
+    return list_fresh_job_sources()
+
+
+@app.post("/api/fresh-jobs/start", response_model=FreshJobRunSummary)
+async def start_fresh_jobs_scan(payload: FreshJobSearchRequest) -> FreshJobRunSummary:
+    run_id = uuid.uuid4().hex
+    summary = create_fresh_job_run(
+        run_id=run_id,
+        role=payload.role,
+        min_experience=payload.min_experience,
+        max_experience=payload.max_experience,
+        hours=payload.hours,
+        location=payload.location,
+        strict_title_match=payload.strict_title_match,
+        exp_mode=payload.exp_mode,
+        small_orgs_only=payload.small_orgs_only,
+    )
+    scan = ActiveFreshJobScan(run_id=run_id, request=payload)
+    active_fresh_scans[run_id] = scan
+    scan.task = asyncio.create_task(_execute_fresh_scan_task(scan))
+    return summary
+
+
+@app.post("/api/fresh-jobs/stop/{run_id}")
+async def stop_fresh_jobs_scan(run_id: str) -> dict[str, str]:
+    scan = active_fresh_scans.get(run_id)
+    if not scan or scan.finished:
+        existing = get_fresh_job_run(run_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Scan run not found.")
+        return {"run_id": run_id, "status": existing.status}
+    scan.stop_event.set()
+    return {"run_id": run_id, "status": "stopping"}
+
+
+@app.get("/api/fresh-jobs/stream/{run_id}")
+async def stream_fresh_jobs_scan(run_id: str):
+    scan = active_fresh_scans.get(run_id)
+    if not scan:
+        run = get_fresh_job_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Scan run not found.")
+
+        async def replay():
+            for log in run.logs:
+                yield _format_sse("log", log.model_dump())
+            for st in run.source_stats:
+                yield _format_sse("source_stat", st.model_dump())
+            for res in run.results:
+                yield _format_sse("result", res.model_dump())
+            yield _format_sse(
+                "done",
+                {
+                    "run_id": run.run_id,
+                    "status": run.status,
+                    "total_fetched": run.total_fetched,
+                    "within_hours_count": run.within_hours_count,
+                    "matched_count": run.matched_count,
+                    "small_org_count": run.small_org_count,
+                    "finished_at": run.finished_at,
+                },
+            )
+
+        return StreamingResponse(
+            replay(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=500)
+    history_snapshot = list(scan.history)
+    is_finished = scan.finished
+    if not is_finished:
+        scan.subscribers.append(queue)
+
+    async def gen():
+        try:
+            for item in history_snapshot:
+                yield _format_sse(item["event"], item["data"])
+            if is_finished:
+                return
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    break
+                yield _format_sse(item["event"], item["data"])
+        finally:
+            if queue in scan.subscribers:
+                scan.subscribers.remove(queue)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/fresh-jobs/runs", response_model=list[FreshJobRunSummary])
+async def get_fresh_job_runs() -> list[FreshJobRunSummary]:
+    return list_fresh_job_runs()
+
+
+@app.get("/api/fresh-jobs/runs/{run_id}", response_model=FreshJobRunDetail)
+async def get_fresh_job_run_detail(run_id: str) -> FreshJobRunDetail:
+    detail = get_fresh_job_run(run_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Fresh jobs run not found.")
+    return detail
+
+
+@app.delete("/api/fresh-jobs/runs/{run_id}")
+async def remove_fresh_job_run(run_id: str) -> dict[str, Any]:
+    scan = active_fresh_scans.get(run_id)
+    if scan and not scan.finished:
+        raise HTTPException(status_code=409, detail="Stop the active scan before deleting it.")
+    deleted = delete_fresh_job_run(run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Fresh jobs run not found.")
+    active_fresh_scans.pop(run_id, None)
+    return {"deleted": True, "run_id": run_id}
+
+
+@app.get("/api/fresh-jobs/runs/{run_id}/export")
+async def export_fresh_job_run(
+    run_id: str,
+    format: Literal["csv", "json"] = Query(default="csv"),
+):
+    if format == "csv":
+        exported = export_fresh_job_run_csv(run_id)
+        if not exported:
+            raise HTTPException(status_code=404, detail="Fresh jobs run not found.")
+        filename, content = exported
+        return Response(
+            content=content,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    exported = export_fresh_job_run_json(run_id)
+    if not exported:
+        raise HTTPException(status_code=404, detail="Fresh jobs run not found.")
     filename, content = exported
     return Response(
         content=content,

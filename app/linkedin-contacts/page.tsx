@@ -3,11 +3,21 @@
 import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import WorkspaceNav from "@/app/components/workspace-nav";
+import {
+  JobScannerForm,
+  JobScannerResults,
+  type JobScanPayload,
+  type MatchedJobResult,
+} from "@/app/linkedin-contacts/job-scanner-panel";
 import { loadRecipients, saveRecipients } from "@/lib/outreach";
 
+type RunMode = "people" | "posts" | "jobs";
 type RunStatus = "idle" | "running" | "paused_login" | "completed" | "stopped" | "error";
 type LogLevel = "info" | "success" | "warn" | "error" | "skip" | "auth";
 type ContactSubFilter = "any" | "email" | "phone";
+type PostSubFilter = "any" | "email" | "apply" | "experience";
+type DatePostedFilter = "past-24h" | "past-week" | "past-month" | "any";
+type PostSortBy = "date_posted" | "relevance";
 
 type ContactResult = {
   name: string;
@@ -24,6 +34,53 @@ type ContactResult = {
   checked_at: string;
 };
 
+type HiringPostResult = {
+  post_key: string;
+  author_name: string;
+  author_headline: string;
+  author_url: string | null;
+  post_url: string | null;
+  posted_text: string;
+  role_title: string | null;
+  experience: string | null;
+  email: string | null;
+  emails: string[];
+  apply_link: string | null;
+  all_links: string[];
+  is_hiring: boolean;
+  post_text: string;
+  has_contact_info: boolean;
+  status: "found" | "skipped" | "error";
+  checked_at: string;
+  job_id?: string;
+  source_query?: string;
+  first_seen_at?: string;
+  last_seen_at?: string;
+  seen_count?: number;
+};
+
+const VISITED_LINKS_KEY = "smart-mail-visited-apply-links-v1";
+
+function loadVisitedLinksLocal(): string[] {
+  try {
+    const raw = localStorage.getItem(VISITED_LINKS_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((u): u is string => typeof u === "string" && u.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveVisitedLinksLocal(urls: Set<string>) {
+  try {
+    localStorage.setItem(VISITED_LINKS_KEY, JSON.stringify(Array.from(urls)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 type LogEntry = {
   level: LogLevel;
   message: string;
@@ -32,6 +89,7 @@ type LogEntry = {
 
 type RunSummary = {
   job_id: string;
+  mode?: RunMode;
   query: string;
   max_profiles: number;
   min_delay: number;
@@ -47,6 +105,8 @@ type RunSummary = {
 
 type RunDetail = RunSummary & {
   results: ContactResult[];
+  post_results?: HiringPostResult[];
+  job_results?: MatchedJobResult[];
   logs: LogEntry[];
 };
 
@@ -67,6 +127,24 @@ const EXAMPLE_QUERIES = [
   "Razorpay Engineering Manager",
   "Zepto Product Manager",
 ];
+
+const EXAMPLE_POST_QUERIES = [
+  "Data Engineer",
+  "SDE-1",
+  "AI ML Engineer",
+  "Backend Engineer",
+];
+
+function shortUrlLabel(rawUrl: string) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^www\./, "");
+    const path = u.pathname && u.pathname !== "/" ? u.pathname.slice(0, 22) : "";
+    return `${host}${path}${u.pathname.length > 22 ? "…" : ""}`;
+  } catch {
+    return rawUrl.slice(0, 28);
+  }
+}
 
 function formatTime(iso: string) {
   try {
@@ -103,11 +181,24 @@ export default function LinkedInContactsPage() {
   const [session, setSession] = useState<SessionStatus | null>(null);
   const [openingLogin, setOpeningLogin] = useState(false);
 
+  const [searchMode, setSearchMode] = useState<RunMode>("people");
+  const [viewingMode, setViewingMode] = useState<RunMode>("people");
+
   const [query, setQuery] = useState("");
   const [maxProfilesInput, setMaxProfilesInput] = useState(15);
   const [minDelay, setMinDelay] = useState(5);
   const [maxDelay, setMaxDelay] = useState(10);
   const [formError, setFormError] = useState("");
+
+  // Hiring Posts search inputs
+  const [postQuery, setPostQuery] = useState("");
+  const [maxPostsInput, setMaxPostsInput] = useState(20);
+  const [datePosted, setDatePosted] = useState<DatePostedFilter>("past-week");
+  const [postSortBy, setPostSortBy] = useState<PostSortBy>("date_posted");
+  const [includeHiringKeyword, setIncludeHiringKeyword] = useState(true);
+  const [onlyHiringPosts, setOnlyHiringPosts] = useState(true);
+  const [postMinDelay, setPostMinDelay] = useState(3);
+  const [postMaxDelay, setPostMaxDelay] = useState(6);
 
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -128,9 +219,21 @@ export default function LinkedInContactsPage() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logsExpanded, setLogsExpanded] = useState(true);
   const [results, setResults] = useState<ContactResult[]>([]);
+  const [postResults, setPostResults] = useState<HiringPostResult[]>([]);
+  const [jobResults, setJobResults] = useState<MatchedJobResult[]>([]);
+  const [jobViewSource, setJobViewSource] = useState<"current" | "saved">("current");
+  const [savedJobs, setSavedJobs] = useState<MatchedJobResult[]>([]);
+  const [loadingSavedJobs, setLoadingSavedJobs] = useState(false);
 
   const [onlyWithContact, setOnlyWithContact] = useState(true);
   const [subFilter, setSubFilter] = useState<ContactSubFilter>("any");
+  const [onlyPostWithContact, setOnlyPostWithContact] = useState(false);
+  const [postSubFilter, setPostSubFilter] = useState<PostSubFilter>("any");
+  const [postViewSource, setPostViewSource] = useState<"current" | "saved">("current");
+  const [savedPosts, setSavedPosts] = useState<HiringPostResult[]>([]);
+  const [loadingSavedPosts, setLoadingSavedPosts] = useState(false);
+  const [visitedLinks, setVisitedLinks] = useState<Set<string>>(new Set());
+  const [collapsedRuns, setCollapsedRuns] = useState<Set<string>>(new Set());
   const [tableFilter, setTableFilter] = useState("");
   const [copiedKey, setCopiedKey] = useState("");
 
@@ -142,6 +245,12 @@ export default function LinkedInContactsPage() {
   const eventSourceRef = useRef<EventSource | null>(null);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
   const checkedEmailsRef = useRef<Set<string>>(new Set());
+  const activeJobIdRef = useRef<string | null>(null);
+  const attachStreamRef = useRef<((jobId: string) => void) | null>(null);
+
+  useEffect(() => {
+    activeJobIdRef.current = activeJobId;
+  }, [activeJobId]);
 
   const showNotice = useCallback((text: string, type: "success" | "error" = "success") => {
     setNotice({ type, text });
@@ -198,15 +307,128 @@ export default function LinkedInContactsPage() {
     }
   }, []);
 
-  const refreshRuns = useCallback(async () => {
+  const refreshRuns = useCallback(async (recoverActive = false) => {
     try {
       const res = await fetch("/api/linkedin/runs", { cache: "no-store" });
       if (!res.ok) return;
       const list = (await res.json()) as RunSummary[];
-      if (Array.isArray(list)) setRuns(list);
+      if (!Array.isArray(list)) return;
+      setRuns(list);
+
+      if (recoverActive && !activeJobIdRef.current) {
+        const liveRun = list.find(
+          (r) => r.status === "running" || r.status === "paused_login",
+        );
+        if (liveRun) {
+          const liveMode: RunMode = liveRun.mode === "jobs" ? "jobs" : liveRun.mode === "posts" ? "posts" : "people";
+          activeJobIdRef.current = liveRun.job_id;
+          setActiveJobId(liveRun.job_id);
+          setViewingJobId(liveRun.job_id);
+          setViewingMode(liveMode);
+          setSearchMode(liveMode);
+          setViewingQuery(liveRun.query);
+          setJobStatus(liveRun.status);
+          setPhase(liveRun.status);
+          setCheckedCount(liveRun.checked_count);
+          setFoundCount(liveRun.found_count);
+          setTotalCollected(liveRun.total_collected);
+          setRunMaxProfiles(liveRun.max_profiles);
+          setLogs([]);
+          setResults([]);
+          setPostResults([]);
+          setJobResults([]);
+          if (liveRun.status === "paused_login") {
+            setLoginReason("LinkedIn login or verification required.");
+          }
+          attachStreamRef.current?.(liveRun.job_id);
+        }
+      }
     } catch {
       // scraper may be offline
     }
+  }, []);
+
+  const refreshSavedPosts = useCallback(async () => {
+    setLoadingSavedPosts(true);
+    try {
+      const res = await fetch("/api/linkedin/posts/saved", { cache: "no-store" });
+      if (!res.ok) return;
+      const list = (await res.json()) as HiringPostResult[];
+      if (Array.isArray(list)) {
+        setSavedPosts(list);
+        const emails = list.flatMap((p) => p.emails || (p.email ? [p.email] : []));
+        if (emails.length > 0) void checkContactedEmails(emails);
+      }
+    } catch {
+      // scraper may be offline
+    } finally {
+      setLoadingSavedPosts(false);
+    }
+  }, [checkContactedEmails]);
+
+  const refreshSavedJobs = useCallback(async () => {
+    setLoadingSavedJobs(true);
+    try {
+      const res = await fetch("/api/linkedin/jobs/saved", { cache: "no-store" });
+      if (!res.ok) return;
+      const list = (await res.json()) as MatchedJobResult[];
+      if (Array.isArray(list)) {
+        setSavedJobs(list);
+        const emails = list.flatMap((j) => j.emails || []);
+        if (emails.length > 0) void checkContactedEmails(emails);
+      }
+    } catch {
+      // scraper may be offline
+    } finally {
+      setLoadingSavedJobs(false);
+    }
+  }, [checkContactedEmails]);
+
+  const refreshVisitedLinks = useCallback(async () => {
+    const localUrls = loadVisitedLinksLocal();
+    try {
+      const res = await fetch("/api/linkedin/posts/visited", { cache: "no-store" });
+      if (res.ok) {
+        const rows = (await res.json()) as Array<{ url?: string }>;
+        const merged = new Set([
+          ...localUrls,
+          ...rows.map((r) => r.url).filter((u): u is string => Boolean(u)),
+        ]);
+        setVisitedLinks(merged);
+        saveVisitedLinksLocal(merged);
+        return;
+      }
+    } catch {
+      // fall back to local cache if backend offline or older version
+    }
+    setVisitedLinks(new Set(localUrls));
+  }, []);
+
+  const markLinkVisited = useCallback((url: string, kind: "apply" | "post") => {
+    if (!url) return;
+    setVisitedLinks((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      saveVisitedLinksLocal(next);
+      return next;
+    });
+    void fetch("/api/linkedin/posts/visited", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, kind }),
+    }).catch(() => {
+      // local state + localStorage already saved
+    });
+  }, []);
+
+  const toggleRunCollapsed = useCallback((jobId: string) => {
+    setCollapsedRuns((prev) => {
+      const next = new Set(prev);
+      if (next.has(jobId)) next.delete(jobId);
+      else next.add(jobId);
+      return next;
+    });
   }, []);
 
   const closeStream = useCallback(() => {
@@ -272,6 +494,48 @@ export default function LinkedInContactsPage() {
         }
       });
 
+      es.addEventListener("post_result", (event) => {
+        try {
+          const item = JSON.parse((event as MessageEvent).data) as HiringPostResult;
+          setViewingMode("posts");
+          setPostResults((prev) => {
+            const idx = prev.findIndex((r) => r.post_key === item.post_key);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = item;
+              return next;
+            }
+            return [...prev, item];
+          });
+          if (item.emails && item.emails.length > 0) {
+            void checkContactedEmails(item.emails);
+          }
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("job_result", (event) => {
+        try {
+          const item = JSON.parse((event as MessageEvent).data) as MatchedJobResult;
+          setViewingMode("jobs");
+          setJobResults((prev) => {
+            const idx = prev.findIndex((r) => r.job_key === item.job_key);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = item;
+              return next;
+            }
+            return [...prev, item];
+          });
+          if (item.emails && item.emails.length > 0) {
+            void checkContactedEmails(item.emails);
+          }
+        } catch {
+          // ignore
+        }
+      });
+
       es.addEventListener("login_required", (event) => {
         try {
           const payload = JSON.parse((event as MessageEvent).data) as { reason?: string };
@@ -299,9 +563,12 @@ export default function LinkedInContactsPage() {
           if (typeof d.total_collected === "number") setTotalCollected(d.total_collected);
           setLoginReason("");
           setIsStopping(false);
+          activeJobIdRef.current = null;
           setActiveJobId(null);
           showNotice(d.message || `Run finished (${d.status}).`, d.status === "error" ? "error" : "success");
-          void refreshRuns();
+          void refreshRuns(false);
+          void refreshSavedPosts();
+          void refreshSavedJobs();
           void refreshSession();
         } catch {
           // ignore
@@ -313,15 +580,22 @@ export default function LinkedInContactsPage() {
         }
       });
     },
-    [checkContactedEmails, closeStream, refreshRuns, refreshSession, showNotice],
+    [checkContactedEmails, closeStream, refreshRuns, refreshSavedJobs, refreshSavedPosts, refreshSession, showNotice],
   );
+
+  useEffect(() => {
+    attachStreamRef.current = attachStream;
+  }, [attachStream]);
 
   useEffect(() => {
     syncRecipientSet();
     void refreshSession();
-    void refreshRuns();
+    void refreshRuns(true);
+    void refreshSavedPosts();
+    void refreshSavedJobs();
+    void refreshVisitedLinks();
     return () => closeStream();
-  }, [closeStream, refreshRuns, refreshSession, syncRecipientSet]);
+  }, [closeStream, refreshRuns, refreshSavedJobs, refreshSavedPosts, refreshSession, refreshVisitedLinks, syncRecipientSet]);
 
   useEffect(() => {
     if (!session?.browser_open && jobStatus !== "paused_login") return;
@@ -403,8 +677,10 @@ export default function LinkedInContactsPage() {
         throw new Error(data.error || data.detail || "Failed to start search.");
       }
 
+      activeJobIdRef.current = data.job_id;
       setActiveJobId(data.job_id);
       setViewingJobId(data.job_id);
+      setViewingMode("people");
       setViewingQuery(data.query || trimmed);
       setJobStatus("running");
       setPhase("searching");
@@ -414,8 +690,9 @@ export default function LinkedInContactsPage() {
       setRunMaxProfiles(data.max_profiles || maxProfilesInput);
       setLogs([]);
       setResults([]);
+      setPostResults([]);
       attachStream(data.job_id);
-      void refreshRuns();
+      void refreshRuns(false);
       showNotice(`Started searching LinkedIn for "${trimmed}".`, "success");
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "Failed to start scraping job.", "error");
@@ -424,18 +701,158 @@ export default function LinkedInContactsPage() {
     }
   }
 
-  async function handleStop() {
-    if (!activeJobId) return;
+  async function handleStartPosts(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = postQuery.trim();
+    if (!trimmed) {
+      setFormError("Enter a role title to search in LinkedIn posts.");
+      return;
+    }
+    if (Number.isNaN(maxPostsInput) || maxPostsInput < 1 || maxPostsInput > 100) {
+      setFormError("Max posts must be between 1 and 100.");
+      return;
+    }
+    if (Number.isNaN(postMinDelay) || postMinDelay < 1 || Number.isNaN(postMaxDelay) || postMaxDelay < postMinDelay) {
+      setFormError("Ensure Min Delay >= 1s and Max Delay >= Min Delay.");
+      return;
+    }
+
+    setFormError("");
+    setNotice(null);
+    setIsStarting(true);
+    setIsStopping(false);
+    setLoginReason("");
+
+    try {
+      const res = await fetch("/api/linkedin/scrape/posts/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: trimmed,
+          max_posts: Math.floor(maxPostsInput),
+          date_posted: datePosted,
+          sort_by: postSortBy,
+          include_hiring_keyword: includeHiringKeyword,
+          only_hiring: onlyHiringPosts,
+          min_delay: postMinDelay,
+          max_delay: postMaxDelay,
+        }),
+      });
+      const data = (await res.json()) as {
+        job_id?: string;
+        query?: string;
+        max_profiles?: number;
+        error?: string;
+        detail?: string;
+      };
+      if (!res.ok || !data.job_id) {
+        throw new Error(data.error || data.detail || "Failed to start post search.");
+      }
+
+      activeJobIdRef.current = data.job_id;
+      setActiveJobId(data.job_id);
+      setViewingJobId(data.job_id);
+      setViewingMode("posts");
+      setPostViewSource("current");
+      setViewingQuery(data.query || trimmed);
+      setJobStatus("running");
+      setPhase("scanning_posts");
+      setCheckedCount(0);
+      setFoundCount(0);
+      setTotalCollected(0);
+      setRunMaxProfiles(data.max_profiles || maxPostsInput);
+      setLogs([]);
+      setResults([]);
+      setPostResults([]);
+      setJobResults([]);
+      attachStream(data.job_id);
+      void refreshRuns(false);
+      showNotice(`Started scanning LinkedIn hiring posts for "${trimmed}".`, "success");
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Failed to start post search.", "error");
+    } finally {
+      setIsStarting(false);
+    }
+  }
+
+  async function handleStartJobs(payload: JobScanPayload) {
+    setFormError("");
+    setNotice(null);
+    setIsStarting(true);
+    setIsStopping(false);
+    setLoginReason("");
+
+    try {
+      const res = await fetch("/api/linkedin/scrape/jobs/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        job_id?: string;
+        query?: string;
+        max_profiles?: number;
+        error?: string;
+        detail?: string;
+      };
+      if (!res.ok || !data.job_id) {
+        throw new Error(data.error || data.detail || "Failed to start job scan.");
+      }
+
+      activeJobIdRef.current = data.job_id;
+      setActiveJobId(data.job_id);
+      setViewingJobId(data.job_id);
+      setViewingMode("jobs");
+      setJobViewSource("current");
+      setViewingQuery(data.query || payload.query);
+      setJobStatus("running");
+      setPhase("searching_jobs");
+      setCheckedCount(0);
+      setFoundCount(0);
+      setTotalCollected(0);
+      setRunMaxProfiles(data.max_profiles || payload.max_jobs);
+      setLogs([]);
+      setResults([]);
+      setPostResults([]);
+      setJobResults([]);
+      attachStream(data.job_id);
+      void refreshRuns(false);
+      showNotice(`Started LinkedIn Job Scanner for "${payload.query}".`, "success");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to start job scan.";
+      setFormError(msg);
+      showNotice(msg, "error");
+    } finally {
+      setIsStarting(false);
+    }
+  }
+
+  async function handleStop(jobIdOverride?: string) {
+    const targetJobId = jobIdOverride || activeJobId;
+    if (!targetJobId) return;
     setIsStopping(true);
     try {
-      const res = await fetch(`/api/linkedin/scrape/stop/${encodeURIComponent(activeJobId)}`, {
+      const res = await fetch(`/api/linkedin/scrape/stop/${encodeURIComponent(targetJobId)}`, {
         method: "POST",
       });
+      const data = (await res.json()) as { detail?: string; error?: string; status?: string };
       if (!res.ok) {
-        const data = (await res.json()) as { detail?: string; error?: string };
         throw new Error(data.error || data.detail || "Failed to stop job.");
       }
+      if (data.status && data.status !== "stopping") {
+        // Already finished on backend; sync UI state immediately.
+        setIsStopping(false);
+        activeJobIdRef.current = null;
+        setActiveJobId(null);
+        setJobStatus(
+          data.status === "completed" || data.status === "stopped" || data.status === "error"
+            ? data.status
+            : "stopped",
+        );
+        setLoginReason("");
+      }
       showNotice("Stop signal sent — keeping all contacts found so far.", "success");
+      void refreshRuns(false);
     } catch (err) {
       setIsStopping(false);
       showNotice(err instanceof Error ? err.message : "Failed to stop job.", "error");
@@ -479,7 +896,12 @@ export default function LinkedInContactsPage() {
       });
       if (!res.ok) throw new Error("Could not load run details.");
       const detail = (await res.json()) as RunDetail;
+      const runMode: RunMode = detail.mode === "jobs" ? "jobs" : detail.mode === "posts" ? "posts" : "people";
       setViewingJobId(detail.job_id);
+      setViewingMode(runMode);
+      setSearchMode(runMode);
+      if (runMode === "posts") setPostViewSource("current");
+      if (runMode === "jobs") setJobViewSource("current");
       setViewingQuery(detail.query);
       setJobStatus(detail.status);
       setPhase(detail.status);
@@ -489,11 +911,28 @@ export default function LinkedInContactsPage() {
       setRunMaxProfiles(detail.max_profiles);
       setLogs(detail.logs || []);
       setResults(detail.results || []);
-      setLoginReason("");
-      const emails = (detail.results || [])
-        .map((r) => r.email)
-        .filter((e): e is string => Boolean(e));
-      if (emails.length > 0) void checkContactedEmails(emails);
+      setPostResults(detail.post_results || []);
+      setJobResults(detail.job_results || []);
+      if (detail.status === "running" || detail.status === "paused_login") {
+        activeJobIdRef.current = detail.job_id;
+        setActiveJobId(detail.job_id);
+        setLoginReason(detail.status === "paused_login" ? "LinkedIn login or verification required." : "");
+        setLogs([]);
+        setResults([]);
+        setPostResults([]);
+        setJobResults([]);
+        attachStream(detail.job_id);
+      } else {
+        setLoginReason("");
+        const emails = runMode === "jobs"
+          ? (detail.job_results || []).flatMap((j) => j.emails || [])
+          : runMode === "posts"
+            ? (detail.post_results || []).flatMap((p) => p.emails || [])
+            : (detail.results || [])
+                .map((r) => r.email)
+                .filter((e): e is string => Boolean(e));
+        if (emails.length > 0) void checkContactedEmails(emails);
+      }
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "Could not load run.", "error");
     }
@@ -504,7 +943,10 @@ export default function LinkedInContactsPage() {
       const res = await fetch(`/api/linkedin/runs/${encodeURIComponent(jobId)}`, {
         method: "DELETE",
       });
-      if (!res.ok) throw new Error("Could not delete run.");
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
+        throw new Error(data.error || data.detail || "Could not delete run.");
+      }
       setRuns((prev) => prev.filter((r) => r.job_id !== jobId));
       if (viewingJobId === jobId) {
         setViewingJobId(null);
@@ -515,6 +957,7 @@ export default function LinkedInContactsPage() {
         setTotalCollected(0);
         setLogs([]);
         setResults([]);
+        setPostResults([]);
       }
       showNotice("Deleted run from local history.", "success");
     } catch (err) {
@@ -590,12 +1033,109 @@ export default function LinkedInContactsPage() {
     [contactedSet, filteredResults],
   );
 
+  const activePostList = postViewSource === "saved" ? savedPosts : postResults;
+
+  const postStats = useMemo(() => {
+    const withContact = activePostList.filter((p) => p.has_contact_info).length;
+    const withEmail = activePostList.filter((p) => (p.emails?.length ?? 0) > 0 || Boolean(p.email)).length;
+    const withApply = activePostList.filter((p) => Boolean(p.apply_link)).length;
+    const withExp = activePostList.filter((p) => Boolean(p.experience)).length;
+    const uniqueEmailCount = new Set(
+      activePostList.flatMap((p) => (p.emails || (p.email ? [p.email] : [])).map((e) => e.toLowerCase())),
+    ).size;
+    return {
+      total: activePostList.length,
+      withContact,
+      withEmail,
+      withApply,
+      withExp,
+      uniqueEmailCount,
+    };
+  }, [activePostList]);
+
+  const filteredPostResults = useMemo(() => {
+    const q = tableFilter.trim().toLowerCase();
+    return activePostList.filter((p) => {
+      const pEmails = p.emails && p.emails.length > 0 ? p.emails : p.email ? [p.email] : [];
+      if (onlyPostWithContact && !p.has_contact_info) return false;
+      if (postSubFilter === "email" && pEmails.length === 0) return false;
+      if (postSubFilter === "apply" && !p.apply_link) return false;
+      if (postSubFilter === "experience" && !p.experience) return false;
+      if (!q) return true;
+      return [
+        p.experience,
+        p.apply_link,
+        p.post_url,
+        p.source_query,
+        ...pEmails,
+      ]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q));
+    });
+  }, [activePostList, onlyPostWithContact, postSubFilter, tableFilter]);
+
+  const groupedSavedRuns = useMemo(() => {
+    if (postViewSource !== "saved") return [];
+    const runMetaById = new Map(runs.map((r) => [r.job_id, r]));
+    const groups = new Map<
+      string,
+      {
+        jobId: string;
+        query: string;
+        startedAt: string;
+        posts: HiringPostResult[];
+      }
+    >();
+
+    for (const post of filteredPostResults) {
+      const jobId = post.job_id || "unknown";
+      const runMeta = runMetaById.get(jobId);
+      const existing = groups.get(jobId);
+      if (existing) {
+        existing.posts.push(post);
+      } else {
+        groups.set(jobId, {
+          jobId,
+          query: runMeta?.query || post.source_query || "Hiring posts run",
+          startedAt: runMeta?.started_at || post.last_seen_at || post.checked_at,
+          posts: [post],
+        });
+      }
+    }
+
+    return Array.from(groups.values()).sort(
+      (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+    );
+  }, [filteredPostResults, postViewSource, runs]);
+
+  const allPostEmailsInView = useMemo(
+    () =>
+      Array.from(
+        new Map(
+          filteredPostResults
+            .flatMap((p) => p.emails || [])
+            .map((e) => [e.toLowerCase(), e]),
+        ).values(),
+      ),
+    [filteredPostResults],
+  );
+
+  const newPostEmailsInView = useMemo(
+    () => allPostEmailsInView.filter((e) => !contactedSet.has(e.toLowerCase())),
+    [allPostEmailsInView, contactedSet],
+  );
+
   const isActive = activeJobId !== null && (jobStatus === "running" || jobStatus === "paused_login");
-  const denom = totalCollected > 0 ? Math.max(totalCollected, checkedCount, 1) : Math.max(runMaxProfiles, 1);
+  const progressValue = viewingMode === "posts" || viewingMode === "jobs" ? totalCollected : checkedCount;
+  const denom = viewingMode === "posts" || viewingMode === "jobs"
+    ? Math.max(runMaxProfiles, totalCollected, 1)
+    : totalCollected > 0
+      ? Math.max(totalCollected, checkedCount, 1)
+      : Math.max(runMaxProfiles, 1);
   const progressPct =
     jobStatus === "idle"
       ? 0
-      : Math.min(100, Math.round((checkedCount / denom) * 100));
+      : Math.min(100, Math.round((progressValue / denom) * 100));
 
   const sessionDotClass = !session?.reachable
     ? "is-offline"
@@ -647,7 +1187,7 @@ export default function LinkedInContactsPage() {
                 className="li-hero-button"
                 onClick={() => {
                   void refreshSession();
-                  void refreshRuns();
+                  void refreshRuns(true);
                 }}
               >
                 Refresh
@@ -682,7 +1222,7 @@ export default function LinkedInContactsPage() {
                 className="export-button"
                 onClick={() => {
                   void refreshSession();
-                  void refreshRuns();
+                  void refreshRuns(true);
                 }}
               >
                 Check again
@@ -701,6 +1241,14 @@ export default function LinkedInContactsPage() {
             <div className="li-banner-actions">
               <button type="button" className="export-button" onClick={() => void handleOpenLogin()}>
                 Focus Browser
+              </button>
+              <button
+                type="button"
+                className="li-stop-button"
+                disabled={isStopping}
+                onClick={() => void handleStop(activeJobId || viewingJobId || undefined)}
+              >
+                {isStopping ? "Stopping..." : "Stop Run"}
               </button>
               <button
                 type="button"
@@ -723,11 +1271,17 @@ export default function LinkedInContactsPage() {
 
         {/* Search Controls + Run History */}
         <section className="li-top-grid">
-          <form className="feature-card" onSubmit={handleStart}>
+          <div className="feature-card">
             <div className="feature-heading">
               <div>
                 <p className="eyebrow">SEARCH CONTROL</p>
-                <h2>Search LinkedIn People</h2>
+                <h2>
+                  {searchMode === "jobs"
+                    ? "Intelligent Job Scanner"
+                    : searchMode === "posts"
+                      ? "Search Hiring Posts"
+                      : "Search LinkedIn People"}
+                </h2>
               </div>
               {addedToOutreachCount > 0 && (
                 <Link className="li-outreach-link" href="/">
@@ -736,115 +1290,342 @@ export default function LinkedInContactsPage() {
               )}
             </div>
 
-            <label className="form-field" htmlFor="li-query">
-              <span className="field-heading">
-                <span>Search keyword</span>
-                <span className="field-caption">Company + role</span>
-              </span>
-              <input
-                id="li-query"
-                type="text"
-                value={query}
-                disabled={isActive}
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  if (formError) setFormError("");
+            <div className="li-mode-tabs" role="tablist" aria-label="LinkedIn search mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={searchMode === "people"}
+                className={searchMode === "people" ? "is-active" : ""}
+                onClick={() => {
+                  setSearchMode("people");
+                  if (!isActive) setViewingMode("people");
+                  setFormError("");
                 }}
-                placeholder="e.g., Swiggy Talent Acquisition"
+              >
+                People Search
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={searchMode === "posts"}
+                className={searchMode === "posts" ? "is-active" : ""}
+                onClick={() => {
+                  setSearchMode("posts");
+                  if (!isActive) {
+                    setViewingMode("posts");
+                    if (postResults.length === 0 && savedPosts.length > 0) {
+                      setPostViewSource("saved");
+                    }
+                  }
+                  setFormError("");
+                }}
+              >
+                Hiring Posts
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={searchMode === "jobs"}
+                className={searchMode === "jobs" ? "is-active" : ""}
+                onClick={() => {
+                  setSearchMode("jobs");
+                  if (!isActive) {
+                    setViewingMode("jobs");
+                    if (jobResults.length === 0 && savedJobs.length > 0) {
+                      setJobViewSource("saved");
+                    }
+                  }
+                  setFormError("");
+                }}
+              >
+                Job Scanner
+              </button>
+            </div>
+
+            {searchMode === "jobs" ? (
+              <JobScannerForm
+                isActive={isActive}
+                isStarting={isStarting}
+                isStopping={isStopping}
+                scraperOffline={session?.reachable === false}
+                formError={formError}
+                onClearError={() => setFormError("")}
+                onStart={handleStartJobs}
+                onStop={async () => { await handleStop(); }}
               />
-            </label>
+            ) : (
+            <form onSubmit={searchMode === "posts" ? handleStartPosts : handleStart}>
 
-            <div className="li-sample-chips">
-              <span>Try:</span>
-              {EXAMPLE_QUERIES.map((sample) => (
-                <button
-                  key={sample}
-                  type="button"
-                  disabled={isActive}
-                  onClick={() => {
-                    setQuery(sample);
-                    setFormError("");
-                  }}
-                >
-                  {sample}
-                </button>
-              ))}
-            </div>
+            {searchMode === "people" ? (
+              <>
+                <label className="form-field" htmlFor="li-query">
+                  <span className="field-heading">
+                    <span>Search keyword</span>
+                    <span className="field-caption">Company + role</span>
+                  </span>
+                  <input
+                    id="li-query"
+                    type="text"
+                    value={query}
+                    disabled={isActive}
+                    onChange={(e) => {
+                      setQuery(e.target.value);
+                      if (formError) setFormError("");
+                    }}
+                    placeholder="e.g., Swiggy Talent Acquisition"
+                  />
+                </label>
 
-            <div className="li-search-grid">
-              <label className="form-field" htmlFor="li-max">
-                <span className="field-heading"><span>Max profiles</span></span>
-                <input
-                  id="li-max"
-                  type="number"
-                  min={1}
-                  max={200}
-                  disabled={isActive}
-                  value={maxProfilesInput}
-                  onChange={(e) => setMaxProfilesInput(Number(e.target.value))}
-                />
-              </label>
-              <label className="form-field" htmlFor="li-min-delay">
-                <span className="field-heading"><span>Min delay (s)</span></span>
-                <input
-                  id="li-min-delay"
-                  type="number"
-                  min={1}
-                  max={120}
-                  step={0.5}
-                  disabled={isActive}
-                  value={minDelay}
-                  onChange={(e) => setMinDelay(Number(e.target.value))}
-                />
-              </label>
-              <label className="form-field" htmlFor="li-max-delay">
-                <span className="field-heading"><span>Max delay (s)</span></span>
-                <input
-                  id="li-max-delay"
-                  type="number"
-                  min={1}
-                  max={120}
-                  step={0.5}
-                  disabled={isActive}
-                  value={maxDelay}
-                  onChange={(e) => setMaxDelay(Number(e.target.value))}
-                />
-              </label>
-            </div>
+                <div className="li-sample-chips">
+                  <span>Try:</span>
+                  {EXAMPLE_QUERIES.map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      disabled={isActive}
+                      onClick={() => {
+                        setQuery(sample);
+                        setFormError("");
+                      }}
+                    >
+                      {sample}
+                    </button>
+                  ))}
+                </div>
 
-            {maxProfilesInput > 40 && (
-              <p className="li-safety-warning">
-                <strong>Account safety warning:</strong> Checking more than 40 profiles in one run increases the chance of LinkedIn rate limits or temporary restrictions.
-              </p>
-            )}
+                <div className="li-search-grid">
+                  <label className="form-field" htmlFor="li-max">
+                    <span className="field-heading"><span>Max profiles</span></span>
+                    <input
+                      id="li-max"
+                      type="number"
+                      min={1}
+                      max={200}
+                      disabled={isActive}
+                      value={maxProfilesInput}
+                      onChange={(e) => setMaxProfilesInput(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="form-field" htmlFor="li-min-delay">
+                    <span className="field-heading"><span>Min delay (s)</span></span>
+                    <input
+                      id="li-min-delay"
+                      type="number"
+                      min={1}
+                      max={120}
+                      step={0.5}
+                      disabled={isActive}
+                      value={minDelay}
+                      onChange={(e) => setMinDelay(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="form-field" htmlFor="li-max-delay">
+                    <span className="field-heading"><span>Max delay (s)</span></span>
+                    <input
+                      id="li-max-delay"
+                      type="number"
+                      min={1}
+                      max={120}
+                      step={0.5}
+                      disabled={isActive}
+                      value={maxDelay}
+                      onChange={(e) => setMaxDelay(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
 
-            {formError && <p className="ai-inline-error" style={{ marginTop: 10 }}>{formError}</p>}
-
-            <div className="li-form-footer">
-              <span className="recipient-summary">
-                Randomized delay: {minDelay}s–{maxDelay}s per profile
-              </span>
-              <div className="li-banner-actions">
-                {isActive && (
-                  <button
-                    type="button"
-                    className="li-stop-button"
-                    disabled={isStopping}
-                    onClick={() => void handleStop()}
-                  >
-                    {isStopping ? "Stopping..." : "Stop"}
-                  </button>
+                {maxProfilesInput > 40 && (
+                  <p className="li-safety-warning">
+                    <strong>Account safety warning:</strong> Checking more than 40 profiles in one run increases the chance of LinkedIn rate limits or temporary restrictions.
+                  </p>
                 )}
-                <button
-                  type="submit"
-                  className="primary-button"
-                  disabled={isActive || isStarting || session?.reachable === false}
-                >
-                  {isStarting ? "Starting..." : "Start Search"}
-                </button>
-              </div>
-            </div>
-          </form>
+
+                {formError && <p className="ai-inline-error" style={{ marginTop: 10 }}>{formError}</p>}
+
+                <div className="li-form-footer">
+                  <span className="recipient-summary">
+                    Randomized delay: {minDelay}s–{maxDelay}s per profile
+                  </span>
+                  <div className="li-banner-actions">
+                    {isActive && (
+                      <button
+                        type="button"
+                        className="li-stop-button"
+                        disabled={isStopping}
+                        onClick={() => void handleStop()}
+                      >
+                        {isStopping ? "Stopping..." : "Stop"}
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      className="primary-button"
+                      disabled={isActive || isStarting || session?.reachable === false}
+                    >
+                      {isStarting ? "Starting..." : "Start Search"}
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <label className="form-field" htmlFor="li-post-query">
+                  <span className="field-heading">
+                    <span>Role / title</span>
+                    <span className="field-caption">Extracts email, role, exp &amp; apply link</span>
+                  </span>
+                  <input
+                    id="li-post-query"
+                    type="text"
+                    value={postQuery}
+                    disabled={isActive}
+                    onChange={(e) => {
+                      setPostQuery(e.target.value);
+                      if (formError) setFormError("");
+                    }}
+                    placeholder="e.g., Data Engineer, SDE-1, ML Engineer"
+                  />
+                </label>
+
+                <div className="li-sample-chips">
+                  <span>Try:</span>
+                  {EXAMPLE_POST_QUERIES.map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      disabled={isActive}
+                      onClick={() => {
+                        setPostQuery(sample);
+                        setFormError("");
+                      }}
+                    >
+                      {sample}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="li-search-grid">
+                  <label className="form-field" htmlFor="li-post-max">
+                    <span className="field-heading"><span>Max posts</span></span>
+                    <input
+                      id="li-post-max"
+                      type="number"
+                      min={1}
+                      max={100}
+                      disabled={isActive}
+                      value={maxPostsInput}
+                      onChange={(e) => setMaxPostsInput(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="form-field" htmlFor="li-post-date">
+                    <span className="field-heading"><span>Date posted</span></span>
+                    <select
+                      id="li-post-date"
+                      value={datePosted}
+                      disabled={isActive}
+                      onChange={(e) => setDatePosted(e.target.value as DatePostedFilter)}
+                    >
+                      <option value="past-24h">Past 24 hours</option>
+                      <option value="past-week">Past week</option>
+                      <option value="past-month">Past month</option>
+                      <option value="any">Any time</option>
+                    </select>
+                  </label>
+                  <label className="form-field" htmlFor="li-post-sort">
+                    <span className="field-heading"><span>Sort by</span></span>
+                    <select
+                      id="li-post-sort"
+                      value={postSortBy}
+                      disabled={isActive}
+                      onChange={(e) => setPostSortBy(e.target.value as PostSortBy)}
+                    >
+                      <option value="date_posted">Latest first</option>
+                      <option value="relevance">Most relevant</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="li-search-grid" style={{ marginTop: 10 }}>
+                  <label className="form-field" htmlFor="li-post-min-delay">
+                    <span className="field-heading"><span>Min delay (s)</span></span>
+                    <input
+                      id="li-post-min-delay"
+                      type="number"
+                      min={1}
+                      max={60}
+                      step={0.5}
+                      disabled={isActive}
+                      value={postMinDelay}
+                      onChange={(e) => setPostMinDelay(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="form-field" htmlFor="li-post-max-delay">
+                    <span className="field-heading"><span>Max delay (s)</span></span>
+                    <input
+                      id="li-post-max-delay"
+                      type="number"
+                      min={1}
+                      max={60}
+                      step={0.5}
+                      disabled={isActive}
+                      value={postMaxDelay}
+                      onChange={(e) => setPostMaxDelay(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+
+                <div className="li-post-options">
+                  <label className="hunter-dedupe-toggle" style={{ marginTop: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={includeHiringKeyword}
+                      disabled={isActive}
+                      onChange={(e) => setIncludeHiringKeyword(e.target.checked)}
+                    />
+                    <span>Append &ldquo;hiring&rdquo; to search query</span>
+                  </label>
+                  <label className="hunter-dedupe-toggle" style={{ marginTop: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={onlyHiringPosts}
+                      disabled={isActive}
+                      onChange={(e) => setOnlyHiringPosts(e.target.checked)}
+                    />
+                    <span>Only keep hiring posts (skip job-seeker posts)</span>
+                  </label>
+                </div>
+
+                {formError && <p className="ai-inline-error" style={{ marginTop: 10 }}>{formError}</p>}
+
+                <div className="li-form-footer">
+                  <span className="recipient-summary">
+                    Expands &ldquo;…more&rdquo; to uncover hidden emails &amp; apply links
+                  </span>
+                  <div className="li-banner-actions">
+                    {isActive && (
+                      <button
+                        type="button"
+                        className="li-stop-button"
+                        disabled={isStopping}
+                        onClick={() => void handleStop()}
+                      >
+                        {isStopping ? "Stopping..." : "Stop"}
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      className="primary-button"
+                      disabled={isActive || isStarting || session?.reachable === false}
+                    >
+                      {isStarting ? "Starting..." : "Search Hiring Posts"}
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+            </form>
+            )}
+          </div>
 
           <section className="feature-card">
             <div className="feature-heading">
@@ -891,9 +1672,14 @@ export default function LinkedInContactsPage() {
                       </div>
                     </div>
                     <div className="li-history-meta">
-                      <span>{formatRunDate(run.started_at)}</span>
                       <span>
-                        <strong>{run.found_count}</strong>/{run.checked_count} found
+                        <span className={`li-mode-badge ${run.mode === "jobs" ? "is-jobs" : run.mode === "posts" ? "is-posts" : ""}`}>
+                          {run.mode === "jobs" ? "Jobs" : run.mode === "posts" ? "Posts" : "People"}
+                        </span>{" "}
+                        {formatRunDate(run.started_at)}
+                      </span>
+                      <span>
+                        <strong>{run.found_count}</strong>/{run.mode === "posts" || run.mode === "jobs" ? run.total_collected : run.checked_count} found
                       </span>
                     </div>
                     <div className="li-history-actions" onClick={(e) => e.stopPropagation()}>
@@ -905,7 +1691,16 @@ export default function LinkedInContactsPage() {
                           JSON
                         </a>
                       </div>
-                      {activeJobId !== run.job_id && (
+                      {run.status === "running" || run.status === "paused_login" ? (
+                        <button
+                          type="button"
+                          className="li-delete-btn"
+                          disabled={isStopping}
+                          onClick={() => void handleStop(run.job_id)}
+                        >
+                          {isStopping ? "Stopping..." : "Stop"}
+                        </button>
+                      ) : activeJobId !== run.job_id ? (
                         <button
                           type="button"
                           className="li-delete-btn"
@@ -913,7 +1708,7 @@ export default function LinkedInContactsPage() {
                         >
                           Delete
                         </button>
-                      )}
+                      ) : null}
                     </div>
                   </div>
                 ))}
@@ -944,7 +1739,11 @@ export default function LinkedInContactsPage() {
                 )}
               </div>
               <span className="field-caption" style={{ color: "#4a5b74", fontWeight: 650 }}>
-                Checked {checkedCount} / {totalCollected > 0 ? totalCollected : runMaxProfiles} profiles &bull; {foundCount} Public Contacts Found
+                {viewingMode === "jobs"
+                  ? `Analyzed ${checkedCount} job(s) • Matched ${totalCollected}/${runMaxProfiles} • ${foundCount} with Hiring Team / Email`
+                  : viewingMode === "posts"
+                    ? `Scanned ${checkedCount} post(s) • Kept ${totalCollected}/${runMaxProfiles} • ${foundCount} with Email / Apply Link`
+                    : `Checked ${checkedCount} / ${totalCollected > 0 ? totalCollected : runMaxProfiles} profiles • ${foundCount} Public Contacts Found`}
               </span>
             </div>
 
@@ -1011,7 +1810,562 @@ export default function LinkedInContactsPage() {
           )}
         </section>
 
-        {/* Extracted Profiles Table */}
+        {/* Extracted Results (Jobs, Hiring Posts, or People) */}
+        {viewingMode === "jobs" ? (
+          <JobScannerResults
+            currentJobs={jobResults}
+            savedJobs={savedJobs}
+            runs={runs.filter((r) => r.mode === "jobs")}
+            viewingJobId={viewingJobId}
+            viewSource={jobViewSource}
+            loadingSaved={loadingSavedJobs}
+            visitedLinks={visitedLinks}
+            recipientSet={recipientSet}
+            contactedSet={contactedSet}
+            copiedKey={copiedKey}
+            onChangeViewSource={setJobViewSource}
+            onRefreshSaved={() => void refreshSavedJobs()}
+            onMarkVisited={markLinkVisited}
+            onCopy={(key, val, label) => void copyValue(key, val, label)}
+            onAddEmails={addEmailsToOutreach}
+          />
+        ) : viewingMode === "posts" ? (
+          <section className="feature-card li-results-card li-posts-showcase">
+            <div className="feature-heading">
+              <div>
+                <p className="eyebrow">
+                  {postViewSource === "saved" ? "SAVED IN DATABASE (SQLITE)" : "HIRING POSTS"}
+                </p>
+                <h2>
+                  {postViewSource === "saved" ? "Previously collected hiring posts" : "Hiring posts"}
+                </h2>
+              </div>
+              <div className="li-banner-actions">
+                <button
+                  type="button"
+                  className="add-all-button"
+                  disabled={newPostEmailsInView.length === 0}
+                  onClick={() => addEmailsToOutreach(newPostEmailsInView, "All uncontacted post emails")}
+                >
+                  Add {newPostEmailsInView.length} to Outreach
+                </button>
+                <button
+                  type="button"
+                  className="add-all-button"
+                  disabled={allPostEmailsInView.length === 0}
+                  onClick={() =>
+                    void copyValue("all-post-emails", allPostEmailsInView.join(", "), "emails")
+                  }
+                >
+                  {copiedKey === "all-post-emails"
+                    ? "Copied!"
+                    : `Copy emails (${allPostEmailsInView.length})`}
+                </button>
+                <a
+                  className="export-button"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    minHeight: 31,
+                    textDecoration: "none",
+                    pointerEvents:
+                      (postViewSource === "saved" ? savedPosts.length === 0 : !viewingJobId || postResults.length === 0)
+                        ? "none"
+                        : "auto",
+                    opacity:
+                      (postViewSource === "saved" ? savedPosts.length === 0 : !viewingJobId || postResults.length === 0)
+                        ? 0.5
+                        : 1,
+                  }}
+                  href={
+                    postViewSource === "saved"
+                      ? `/api/linkedin/posts/saved/export?format=csv&only_contact=${onlyPostWithContact}`
+                      : viewingJobId
+                        ? `/api/linkedin/runs/${encodeURIComponent(viewingJobId)}/export?format=csv&only_contact=${onlyPostWithContact}`
+                        : "#"
+                  }
+                >
+                  Export CSV
+                </a>
+                <a
+                  className="export-button"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    minHeight: 31,
+                    textDecoration: "none",
+                    pointerEvents:
+                      (postViewSource === "saved" ? savedPosts.length === 0 : !viewingJobId || postResults.length === 0)
+                        ? "none"
+                        : "auto",
+                    opacity:
+                      (postViewSource === "saved" ? savedPosts.length === 0 : !viewingJobId || postResults.length === 0)
+                        ? 0.5
+                        : 1,
+                  }}
+                  href={
+                    postViewSource === "saved"
+                      ? `/api/linkedin/posts/saved/export?format=json&only_contact=${onlyPostWithContact}`
+                      : viewingJobId
+                        ? `/api/linkedin/runs/${encodeURIComponent(viewingJobId)}/export?format=json&only_contact=${onlyPostWithContact}`
+                        : "#"
+                  }
+                >
+                  Export JSON
+                </a>
+              </div>
+            </div>
+
+            <div className="li-post-source-row">
+              <div className="li-mode-tabs" role="tablist" aria-label="Post result source" style={{ marginBottom: 0 }}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={postViewSource === "current"}
+                  className={postViewSource === "current" ? "is-active" : ""}
+                  onClick={() => setPostViewSource("current")}
+                >
+                  Current Run ({postResults.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={postViewSource === "saved"}
+                  className={postViewSource === "saved" ? "is-active" : ""}
+                  onClick={() => {
+                    setPostViewSource("saved");
+                    void refreshSavedPosts();
+                  }}
+                >
+                  Previously Collected ({savedPosts.length})
+                </button>
+              </div>
+              {postViewSource === "saved" && (
+                <button
+                  type="button"
+                  className="li-copy-btn"
+                  style={{ minHeight: 28, padding: "0 10px" }}
+                  onClick={() => void refreshSavedPosts()}
+                  disabled={loadingSavedPosts}
+                >
+                  {loadingSavedPosts ? "Refreshing..." : "Refresh DB"}
+                </button>
+              )}
+            </div>
+
+            <div className="li-post-kpi-strip">
+              <div className="li-post-kpi">
+                <span>Collected</span>
+                <strong>{postStats.total}</strong>
+              </div>
+              <div className="li-post-kpi is-email">
+                <span>With Email</span>
+                <strong>{postStats.withEmail}</strong>
+              </div>
+              <div className="li-post-kpi is-apply">
+                <span>With Apply Link</span>
+                <strong>{postStats.withApply}</strong>
+              </div>
+              <div className="li-post-kpi is-exp">
+                <span>With Experience</span>
+                <strong>{postStats.withExp}</strong>
+              </div>
+            </div>
+
+            <div className="li-results-toolbar">
+              <div className="li-filter-group">
+                <label className="hunter-dedupe-toggle" style={{ marginTop: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={onlyPostWithContact}
+                    onChange={(e) => setOnlyPostWithContact(e.target.checked)}
+                  />
+                  <span>Has Email or Apply Link</span>
+                </label>
+                <div className="li-subtabs" role="tablist">
+                  <button
+                    type="button"
+                    className={postSubFilter === "any" ? "is-active" : ""}
+                    onClick={() => setPostSubFilter("any")}
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    className={postSubFilter === "email" ? "is-active" : ""}
+                    onClick={() => setPostSubFilter("email")}
+                  >
+                    Email
+                  </button>
+                  <button
+                    type="button"
+                    className={postSubFilter === "apply" ? "is-active" : ""}
+                    onClick={() => setPostSubFilter("apply")}
+                  >
+                    Apply Link
+                  </button>
+                  <button
+                    type="button"
+                    className={postSubFilter === "experience" ? "is-active" : ""}
+                    onClick={() => setPostSubFilter("experience")}
+                  >
+                    Experience
+                  </button>
+                </div>
+              </div>
+
+              <input
+                type="text"
+                className="li-filter-input"
+                value={tableFilter}
+                onChange={(e) => setTableFilter(e.target.value)}
+                placeholder="Search experience, email, link..."
+              />
+            </div>
+
+            {filteredPostResults.length === 0 ? (
+              <div className="jobs-empty">
+                {activePostList.length === 0 ? (
+                  <>
+                    <strong>
+                      {postViewSource === "saved"
+                        ? "No saved hiring posts in the database yet"
+                        : "No hiring posts collected yet"}
+                    </strong>
+                    <span>
+                      {postViewSource === "saved"
+                        ? "Run a Hiring Posts search above—every result is saved automatically."
+                        : "Enter a role title above and click “Search Hiring Posts”."}
+                    </span>
+                  </>
+                ) : (
+                  <span>No posts match the active filter.</span>
+                )}
+              </div>
+            ) : postViewSource === "saved" ? (
+              <div className="li-run-groups">
+                {groupedSavedRuns.map((group) => {
+                  const isCollapsed = collapsedRuns.has(group.jobId);
+                  const emailCount = group.posts.filter((p) => (p.emails?.length ?? 0) > 0 || Boolean(p.email)).length;
+                  const applyCount = group.posts.filter((p) => Boolean(p.apply_link)).length;
+                  const visitedCount = group.posts.filter((p) => Boolean(p.apply_link && visitedLinks.has(p.apply_link))).length;
+                  return (
+                    <div className="li-run-group" key={group.jobId}>
+                      <div
+                        className="li-run-group-header"
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => toggleRunCollapsed(group.jobId)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            toggleRunCollapsed(group.jobId);
+                          }
+                        }}
+                      >
+                        <div className="li-run-group-title">
+                          <span className="li-run-chevron" aria-hidden="true">
+                            {isCollapsed ? "▸" : "▾"}
+                          </span>
+                          <div>
+                            <strong>{group.query}</strong>
+                            <span className="li-run-date">{formatRunDate(group.startedAt)}</span>
+                          </div>
+                        </div>
+                        <div className="li-run-group-meta" onClick={(e) => e.stopPropagation()}>
+                          <span className="li-run-stat">{group.posts.length} posts</span>
+                          <span className="li-run-stat is-email">{emailCount} email</span>
+                          <span className="li-run-stat is-apply">{applyCount} apply</span>
+                          {visitedCount > 0 && (
+                            <span className="li-run-stat is-visited">{visitedCount} visited</span>
+                          )}
+                          {group.jobId !== "unknown" && (
+                            <>
+                              <a
+                                className="li-icon-btn"
+                                style={{ textDecoration: "none" }}
+                                href={`/api/linkedin/runs/${encodeURIComponent(group.jobId)}/export?format=csv&only_contact=${onlyPostWithContact}`}
+                              >
+                                CSV
+                              </a>
+                              <a
+                                className="li-icon-btn"
+                                style={{ textDecoration: "none" }}
+                                href={`/api/linkedin/runs/${encodeURIComponent(group.jobId)}/export?format=json&only_contact=${onlyPostWithContact}`}
+                              >
+                                JSON
+                              </a>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {!isCollapsed && (
+                        <div className="li-clean-table-wrap li-run-group-table">
+                          <table className="li-clean-table">
+                            <thead>
+                              <tr>
+                                <th>Experience</th>
+                                <th>Apply Link</th>
+                                <th>Email</th>
+                                <th>Post URL</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {group.posts.map((post) => {
+                                const postEmails = post.emails && post.emails.length > 0
+                                  ? post.emails
+                                  : post.email ? [post.email] : [];
+                                const applyVisited = Boolean(post.apply_link && visitedLinks.has(post.apply_link));
+                                const postVisited = Boolean(post.post_url && visitedLinks.has(post.post_url));
+                                return (
+                                  <tr key={`${group.jobId}:${post.post_key}`} className={applyVisited ? "li-row-visited" : ""}>
+                                    <td>
+                                      {post.experience ? (
+                                        <span className="li-exp-pill">{post.experience}</span>
+                                      ) : (
+                                        <span className="li-muted-dash">—</span>
+                                      )}
+                                    </td>
+                                    <td>
+                                      {post.apply_link ? (
+                                        <div className="li-pill-actions">
+                                          <a
+                                            className={`li-apply-pill ${applyVisited ? "is-visited" : ""}`}
+                                            href={post.apply_link}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            title={applyVisited ? `Visited: ${post.apply_link}` : post.apply_link}
+                                            onClick={() => markLinkVisited(post.apply_link!, "apply")}
+                                            onAuxClick={(e) => { if (e.button === 1) markLinkVisited(post.apply_link!, "apply"); }}
+                                          >
+                                            <span>{shortUrlLabel(post.apply_link)}</span>
+                                            <span aria-hidden="true">{applyVisited ? "✓" : "↗"}</span>
+                                          </a>
+                                          <button
+                                            type="button"
+                                            className="li-icon-btn"
+                                            title="Copy apply link"
+                                            onClick={() => void copyValue(`al:${post.post_key}`, post.apply_link!, "apply link")}
+                                          >
+                                            {copiedKey === `al:${post.post_key}` ? "✓" : "Copy"}
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <span className="li-muted-dash">—</span>
+                                      )}
+                                    </td>
+                                    <td>
+                                      {postEmails.length > 0 ? (
+                                        <div className="li-email-stack">
+                                          {postEmails.map((em) => {
+                                            const isAdded = recipientSet.has(em.toLowerCase());
+                                            const isContacted = contactedSet.has(em.toLowerCase());
+                                            return (
+                                              <div className="li-pill-actions" key={em}>
+                                                <span
+                                                  className={`li-email-pill ${isContacted ? "is-contacted" : ""}`}
+                                                  title={isContacted ? `${em} (already contacted)` : em}
+                                                >
+                                                  {isContacted && <span className="li-dot-amber" />}
+                                                  <span>{em}</span>
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  className="li-icon-btn"
+                                                  title="Copy email"
+                                                  onClick={() => void copyValue(`pe:${post.post_key}:${em}`, em, em)}
+                                                >
+                                                  {copiedKey === `pe:${post.post_key}:${em}` ? "✓" : "Copy"}
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  className={`li-icon-btn ${isAdded ? "is-done" : "is-add"}`}
+                                                  disabled={isAdded}
+                                                  title={isAdded ? "Already in Outreach recipients" : "Add to Outreach recipients"}
+                                                  onClick={() => addEmailsToOutreach([em], em)}
+                                                >
+                                                  {isAdded ? "Added" : "+ Add"}
+                                                </button>
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      ) : (
+                                        <span className="li-muted-dash">—</span>
+                                      )}
+                                    </td>
+                                    <td>
+                                      {post.post_url ? (
+                                        <div className="li-pill-actions">
+                                          <a
+                                            className={`li-post-pill ${postVisited ? "is-visited" : ""}`}
+                                            href={post.post_url}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            title={postVisited ? `Visited: ${post.post_url}` : post.post_url}
+                                            onClick={() => markLinkVisited(post.post_url!, "post")}
+                                            onAuxClick={(e) => { if (e.button === 1) markLinkVisited(post.post_url!, "post"); }}
+                                          >
+                                            <span>{postVisited ? "Visited post" : "Open post"}</span>
+                                            <span aria-hidden="true">{postVisited ? "✓" : "↗"}</span>
+                                          </a>
+                                          <button
+                                            type="button"
+                                            className="li-icon-btn"
+                                            title="Copy post URL"
+                                            onClick={() => void copyValue(`pu:${post.post_key}`, post.post_url!, "post URL")}
+                                          >
+                                            {copiedKey === `pu:${post.post_key}` ? "✓" : "Copy"}
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <span className="li-muted-dash">—</span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="li-clean-table-wrap">
+                <table className="li-clean-table">
+                  <thead>
+                    <tr>
+                      <th>Experience</th>
+                      <th>Apply Link</th>
+                      <th>Email</th>
+                      <th>Post URL</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredPostResults.map((post) => {
+                      const postEmails = post.emails && post.emails.length > 0
+                        ? post.emails
+                        : post.email ? [post.email] : [];
+                      const applyVisited = Boolean(post.apply_link && visitedLinks.has(post.apply_link));
+                      const postVisited = Boolean(post.post_url && visitedLinks.has(post.post_url));
+                      return (
+                        <tr key={post.post_key} className={applyVisited ? "li-row-visited" : ""}>
+                          <td>
+                            {post.experience ? (
+                              <span className="li-exp-pill">{post.experience}</span>
+                            ) : (
+                              <span className="li-muted-dash">—</span>
+                            )}
+                          </td>
+                          <td>
+                            {post.apply_link ? (
+                              <div className="li-pill-actions">
+                                <a
+                                  className={`li-apply-pill ${applyVisited ? "is-visited" : ""}`}
+                                  href={post.apply_link}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title={applyVisited ? `Visited: ${post.apply_link}` : post.apply_link}
+                                  onClick={() => markLinkVisited(post.apply_link!, "apply")}
+                                  onAuxClick={(e) => { if (e.button === 1) markLinkVisited(post.apply_link!, "apply"); }}
+                                >
+                                  <span>{shortUrlLabel(post.apply_link)}</span>
+                                  <span aria-hidden="true">{applyVisited ? "✓" : "↗"}</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  className="li-icon-btn"
+                                  title="Copy apply link"
+                                  onClick={() => void copyValue(`al:${post.post_key}`, post.apply_link!, "apply link")}
+                                >
+                                  {copiedKey === `al:${post.post_key}` ? "✓" : "Copy"}
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="li-muted-dash">—</span>
+                            )}
+                          </td>
+                          <td>
+                            {postEmails.length > 0 ? (
+                              <div className="li-email-stack">
+                                {postEmails.map((em) => {
+                                  const isAdded = recipientSet.has(em.toLowerCase());
+                                  const isContacted = contactedSet.has(em.toLowerCase());
+                                  return (
+                                    <div className="li-pill-actions" key={em}>
+                                      <span
+                                        className={`li-email-pill ${isContacted ? "is-contacted" : ""}`}
+                                        title={isContacted ? `${em} (already contacted)` : em}
+                                      >
+                                        {isContacted && <span className="li-dot-amber" />}
+                                        <span>{em}</span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className="li-icon-btn"
+                                        title="Copy email"
+                                        onClick={() => void copyValue(`pe:${post.post_key}:${em}`, em, em)}
+                                      >
+                                        {copiedKey === `pe:${post.post_key}:${em}` ? "✓" : "Copy"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className={`li-icon-btn ${isAdded ? "is-done" : "is-add"}`}
+                                        disabled={isAdded}
+                                        title={isAdded ? "Already in Outreach recipients" : "Add to Outreach recipients"}
+                                        onClick={() => addEmailsToOutreach([em], em)}
+                                      >
+                                        {isAdded ? "Added" : "+ Add"}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <span className="li-muted-dash">—</span>
+                            )}
+                          </td>
+                          <td>
+                            {post.post_url ? (
+                              <div className="li-pill-actions">
+                                <a
+                                  className={`li-post-pill ${postVisited ? "is-visited" : ""}`}
+                                  href={post.post_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title={postVisited ? `Visited: ${post.post_url}` : post.post_url}
+                                  onClick={() => markLinkVisited(post.post_url!, "post")}
+                                  onAuxClick={(e) => { if (e.button === 1) markLinkVisited(post.post_url!, "post"); }}
+                                >
+                                  <span>{postVisited ? "Visited post" : "Open post"}</span>
+                                  <span aria-hidden="true">{postVisited ? "✓" : "↗"}</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  className="li-icon-btn"
+                                  title="Copy post URL"
+                                  onClick={() => void copyValue(`pu:${post.post_key}`, post.post_url!, "post URL")}
+                                >
+                                  {copiedKey === `pu:${post.post_key}` ? "✓" : "Copy"}
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="li-muted-dash">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        ) : (
         <section className="feature-card li-results-card">
           <div className="feature-heading">
             <div>
@@ -1235,6 +2589,7 @@ export default function LinkedInContactsPage() {
             </div>
           )}
         </section>
+        )}
 
         <footer className="page-footer">
           <span>SMART MAIL</span>
