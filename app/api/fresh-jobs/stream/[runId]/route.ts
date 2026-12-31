@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getLinkedInScraperBaseUrl, isValidJobId } from "@/lib/linkedin-scraper";
+import { getLinkedInScraperBaseUrl, getScraperAuthHeaders, isValidJobId } from "@/lib/linkedin-scraper";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,7 +19,7 @@ export async function GET(
       `${baseUrl}/api/fresh-jobs/stream/${encodeURIComponent(runId)}`,
       {
         cache: "no-store",
-        headers: { Accept: "text/event-stream" },
+        headers: { Accept: "text/event-stream", ...getScraperAuthHeaders() },
         signal: request.signal,
       },
     );

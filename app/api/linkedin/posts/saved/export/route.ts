@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getLinkedInScraperBaseUrl } from "@/lib/linkedin-scraper";
+import { getLinkedInScraperBaseUrl, getScraperAuthHeaders } from "@/lib/linkedin-scraper";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,7 +12,7 @@ export async function GET(request: NextRequest) {
   try {
     const upstream = await fetch(
       `${baseUrl}/api/posts/saved/export?format=${format}&only_contact=${onlyContact}`,
-      { cache: "no-store" },
+      { cache: "no-store", headers: getScraperAuthHeaders() },
     );
 
     if (!upstream.ok) {

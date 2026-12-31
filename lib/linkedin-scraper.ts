@@ -16,6 +16,12 @@ export function getLinkedInScraperBaseUrl(): string {
   return DEFAULT_SCRAPER_URL;
 }
 
+export function getScraperAuthHeaders(): Record<string, string> {
+  const secret = process.env.SCRAPER_API_SECRET?.trim();
+  if (!secret) return {};
+  return { "X-Scraper-Token": secret };
+}
+
 export async function proxyJsonToScraper(
   path: string,
   init?: RequestInit,
@@ -26,6 +32,7 @@ export async function proxyJsonToScraper(
       cache: "no-store",
       ...init,
       headers: {
+        ...getScraperAuthHeaders(),
         ...(init?.body ? { "Content-Type": "application/json" } : {}),
         ...(init?.headers ?? {}),
       },

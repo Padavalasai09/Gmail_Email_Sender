@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getLinkedInScraperBaseUrl, isValidJobId } from "@/lib/linkedin-scraper";
+import { getLinkedInScraperBaseUrl, getScraperAuthHeaders, isValidJobId } from "@/lib/linkedin-scraper";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,7 +17,7 @@ export async function GET(
   try {
     const upstream = await fetch(
       `${baseUrl}/api/fresh-jobs/runs/${encodeURIComponent(runId)}/export?format=${format}`,
-      { cache: "no-store" },
+      { cache: "no-store", headers: getScraperAuthHeaders() },
     );
     if (!upstream.ok) {
       return NextResponse.json({ error: "Could not export run." }, { status: upstream.status });

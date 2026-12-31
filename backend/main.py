@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
 import sys
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Optional
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from models import (
     CandidateProfile,
@@ -217,9 +220,41 @@ app.add_middleware(
 )
 
 
+def _read_scraper_secret() -> str:
+    val = os.environ.get("SCRAPER_API_SECRET", "").strip()
+    if val:
+        return val
+    env_local = Path(__file__).resolve().parent.parent / ".env.local"
+    if env_local.exists():
+        try:
+            for line in env_local.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, raw = line.split("=", 1)
+                if k.strip() == "SCRAPER_API_SECRET":
+                    return raw.strip().strip('"').strip("'")
+        except OSError:
+            pass
+    return ""
+
+
+@app.middleware("http")
+async def require_scraper_token(request: Request, call_next):
+    expected = _read_scraper_secret()
+    if expected and request.method != "OPTIONS" and request.url.path != "/api/health":
+        provided = request.headers.get("X-Scraper-Token", "").strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Unauthorized: invalid or missing X-Scraper-Token header."},
+            )
+    return await call_next(request)
+
+
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health() -> dict[str, Any]:
+    return {"status": "ok", "auth_enabled": bool(_read_scraper_secret())}
 
 
 @app.get("/api/session/status", response_model=SessionStatus)
