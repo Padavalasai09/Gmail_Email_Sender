@@ -547,10 +547,15 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
     if not skip_browser:
         naukri_mgr = NaukriBrowserManager()
         try:
-            print("[Autopilot] Refreshing Naukri profile & re-uploading resume...")
+            is_morning_slot = slot.startswith("morning") or slot == "manual"
             if dry_run:
-                naukri_refresh_msg = f"Dry-run: would re-upload {resume_pdf.name if resume_pdf else 'resume'} & refresh headline."
-            else:
+                naukri_refresh_msg = (
+                    f"Dry-run: would re-upload {resume_pdf.name if resume_pdf else 'resume'} & refresh headline."
+                    if is_morning_slot
+                    else "Skipped (morning-only resume refresh — runs only at 08:00 AM IST)."
+                )
+            elif is_morning_slot:
+                print("[Autopilot] Morning slot: refreshing Naukri profile & re-uploading resume...")
                 ref = await refresh_naukri_profile(
                     manager=naukri_mgr,
                     resume_path=str(resume_pdf) if resume_pdf else None,
@@ -559,6 +564,9 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                 naukri_refresh_msg = ref.get("message") or ("Refreshed" if ref.get("ok") else "Could not refresh")
                 if not ref.get("ok"):
                     warnings.append(f"Naukri refresh: {naukri_refresh_msg}")
+            else:
+                naukri_refresh_msg = "Skipped (morning-only resume refresh — runs only at 08:00 AM IST)."
+                print(f"[Autopilot] {naukri_refresh_msg}")
 
             if not dry_run:
                 print("[Autopilot] Scraping & auto-applying on Naukri (Data Engineer, 0-1 yrs, >=10 LPA or unlisted)...")
