@@ -36,9 +36,11 @@ from job_matcher import parse_job_experience, title_matches_query  # noqa: E402
 from models import NaukriSearchRequest  # noqa: E402
 from naukri_automator import (  # noqa: E402
     NaukriBrowserManager,
+    _evaluate_naukri_salary,
     refresh_naukri_profile,
     run_naukri_scrape_and_apply,
 )
+from scale_careers_scraper import scrape_scale_org_careers  # noqa: E402
 from scraper import BrowserManager, run_linkedin_post_scrape  # noqa: E402
 from storage import (  # noqa: E402
     init_db,
@@ -384,6 +386,86 @@ def _run_cloud_job_discovery() -> dict[str, Any]:
         return {"error": str(exc), "results": []}
 
 
+def _ai_verify_job_match(
+    *,
+    env: dict[str, str],
+    title: str,
+    company: str,
+    description: str,
+    salary_text: str,
+    exp_text: str,
+) -> dict[str, Any]:
+    """
+    Uses Gemini AI to read the FULL job description and strictly verify:
+    - Is this genuinely a Data Engineer / Analytics / ETL / Data Platform role?
+    - Does experience fit 0–1.5 yrs (rejects 2+, 3+, 4+, 5+, senior, lead, staff, III, IV)?
+    - Is annual salary >= 10 LPA (or unspecified)?
+    """
+    # Fast deterministic salary check first
+    if salary_text:
+        sal_ok, sal_reason = _evaluate_naukri_salary(salary_text, 10.0, True)
+        if not sal_ok:
+            return {"is_match": False, "exp_required": exp_text or "unknown", "match_score": 0, "reason": sal_reason}
+
+    # Fast deterministic title rejection for obviously senior/numbered roles
+    if re.search(r"\b(senior|sr\.?|staff|principal|lead|manager|director|architect|engineer\s*[345]|iii|iv|security\s+project|data\s+cent(?:re|er))\b", title, re.I):
+        return {"is_match": False, "exp_required": exp_text or "unknown", "match_score": 0, "reason": f"Senior/unrelated title: {title}"}
+
+    api_key = (env.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        ok, exp_lbl = _is_strictly_relevant(title, exp_text, description)
+        return {"is_match": ok, "exp_required": exp_lbl, "match_score": 65 if ok else 0, "reason": "Rule-based check (no Gemini key)"}
+
+    model = (env.get("GEMINI_MODEL") or os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    prompt = (
+        "You are a strict job-matching screener for this candidate:\n"
+        "- Target Role: Data Engineer (also accepts Analytics Engineer, ETL Developer, Junior/Associate Data Engineer, Data Platform Engineer)\n"
+        "- Candidate Experience: 0 to 1.5 years (currently Infosys, Digital Specialist Programmer)\n"
+        "- Skills: Python, SQL, PySpark, Databricks, Azure Data Factory, ETL/ELT, Data Pipelines\n"
+        "- Salary Rule: MUST be >= 10 LPA if INR salary is mentioned. If salary is NOT disclosed/unspecified, ACCEPT it.\n"
+        "- Experience Rule: ACCEPT ONLY if the role accepts 0, 1, or 1.5 years (e.g., 0-1, 0-2, 1-2, 1-3, fresher, entry-level, OR experience not specified). "
+        "STRICTLY REJECT if minimum required experience is 2+ years, 3+ years, 4+ years, 5+ years, senior, lead, staff, or Data Engineer II/III/IV requiring 2+ yrs.\n"
+        "- Role Rule: STRICTLY REJECT unrelated roles (data center facilities/security, pure frontend/backend/QA/sales/support, Data Scientist PhD, ML Manager).\n\n"
+        f"Job Title: {title}\n"
+        f"Company: {company}\n"
+        f"Salary Text: {salary_text or 'Not specified'}\n"
+        f"Experience Text: {exp_text or 'Not specified'}\n"
+        f"Full Job Description:\n{(description or '')[:3800]}\n\n"
+        "Respond with STRICT JSON ONLY (no markdown):\n"
+        '{"is_match":true/false,"exp_required":"e.g. 0-2 yrs or Unspecified","salary_ok":true/false,"match_score":0-100,"reason":"max 14 words"}'
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
+    payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=14) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        raw = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+        m = re.search(r"\{[\s\S]*\}", raw)
+        if not m:
+            ok, exp_lbl = _is_strictly_relevant(title, exp_text, description)
+            return {"is_match": ok, "exp_required": exp_lbl, "match_score": 55 if ok else 0, "reason": "Fallback rule check"}
+        parsed = json.loads(m.group(0))
+        is_ok = bool(parsed.get("is_match")) and parsed.get("salary_ok", True) is not False
+        return {
+            "is_match": is_ok,
+            "exp_required": str(parsed.get("exp_required") or exp_text or "Unspecified"),
+            "match_score": int(parsed.get("match_score") or (70 if is_ok else 0)),
+            "reason": str(parsed.get("reason") or "")[:120],
+        }
+    except Exception:
+        ok, exp_lbl = _is_strictly_relevant(title, exp_text, description)
+        return {"is_match": ok, "exp_required": exp_lbl, "match_score": 55 if ok else 0, "reason": "Fallback rule check"}
+
+
 def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
     now_ist = report["finished_at_ist"]
     slot = report["slot"]
@@ -411,9 +493,13 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
         for h in hm_emailed
     ]
     ext_rows = [
-        f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{html.escape(e['title'])}</strong><br/>"
-        f"<span style='color:#64748b;font-size:12px;'>{html.escape(e['company'])} &middot; {html.escape(e['exp'])} &middot; {html.escape(e['source'])}</span></td>"
-        f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><a href='{html.escape(e['url'])}' style='color:#4f46e5;font-weight:700;'>Apply Externally &rarr;</a></td></tr>"
+        f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'>"
+        f"<span style='display:inline-block;background:#eef2ff;color:#3730a3;font-size:11px;font-weight:800;padding:1px 6px;border-radius:6px;margin-right:6px;'>{e.get('score', 0)}%</span>"
+        f"<strong>{html.escape(e['title'])}</strong><br/>"
+        f"<span style='color:#64748b;font-size:12px;'>{html.escape(e['company'])} &middot; {html.escape(e['exp'])} &middot; {html.escape(e['source'])}</span>"
+        + (f"<br/><span style='color:#059669;font-size:11.5px;'>AI check: {html.escape(e.get('reason',''))}</span>" if e.get("reason") else "")
+        + f"</td>"
+        f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><a href='{html.escape(e['url'])}' style='color:#4f46e5;font-weight:700;'>Apply &rarr;</a></td></tr>"
         for e in ext_links
     ]
     warn_html = ""
@@ -526,6 +612,8 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                 "title": title,
                 "company": company,
                 "exp": exp_label,
+                "salary": str(j.get("salary") or ""),
+                "description": snippet,
                 "source": str(j.get("source_label") or j.get("source") or "Cloud"),
                 "url": apply_url,
             })
@@ -540,6 +628,40 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                     "url": apply_url,
                     "job_id": _extract_job_id(snippet, apply_url),
                 })
+
+    # ------------------------------------------------------------------
+    # 1B. Scale & High-Growth Organizations Direct Career Pages (95+ orgs)
+    # ------------------------------------------------------------------
+    print("[Autopilot] Scraping 95+ scale organizations' Greenhouse/Lever/Ashby career boards...")
+    try:
+        scale_jobs, orgs_scanned = scrape_scale_org_careers(max_age_hours=336)
+        print(f"[Autopilot] Scale careers scan: {orgs_scanned} orgs checked → {len(scale_jobs)} candidate DE roles.")
+        for sj in scale_jobs:
+            u = str(sj.get("url") or "")
+            if not u or _already_reported_external(u):
+                continue
+            external_links.append({
+                "title": str(sj.get("title") or ""),
+                "company": str(sj.get("company") or ""),
+                "exp": "Check full JD via AI",
+                "salary": "",
+                "description": str(sj.get("description") or ""),
+                "source": str(sj.get("source") or "Scale Careers"),
+                "url": u,
+            })
+            for em in (sj.get("emails") or []):
+                if not _is_bad_email(em) and not _already_emailed(em):
+                    candidate_hm_emails.append({
+                        "email": em,
+                        "company": str(sj.get("company") or ""),
+                        "role": str(sj.get("title") or "Data Engineer"),
+                        "exp": "AI verifying",
+                        "source": str(sj.get("source") or "Scale Careers"),
+                        "url": u,
+                        "job_id": str(sj.get("job_id") or ""),
+                    })
+    except Exception as exc:
+        warnings.append(f"Scale careers scraper warning: {exc}")
 
     # ------------------------------------------------------------------
     # 2. Naukri Resume Re-upload + Direct Auto-Apply (0–1 yrs, >=10 LPA or unlisted)
@@ -756,17 +878,47 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
             if "GMAIL_OUTREACH_APP_PASSWORD" in status_msg and not any("GMAIL_OUTREACH_APP_PASSWORD" in w for w in warnings):
                 warnings.append(f"Add GMAIL_OUTREACH_APP_PASSWORD for {outreach_sender} in .env.local to send hiring-manager outreach emails.")
 
-    # Mark reported external links (deduped across future runs)
-    dedup_ext: list[dict[str, str]] = []
+    # ------------------------------------------------------------------
+    # 4B. Full AI Description Screening for External Links (0–1.5 yrs, >=10 LPA or unlisted)
+    # ------------------------------------------------------------------
+    dedup_raw_ext: list[dict[str, Any]] = []
     seen_ext: set[str] = set()
     for e in external_links:
         u = e["url"].strip()
         if not u or u in seen_ext:
             continue
         seen_ext.add(u)
-        dedup_ext.append(e)
+        dedup_raw_ext.append(e)
+
+    print(f"[Autopilot] AI-reading full descriptions of {min(len(dedup_raw_ext), 45)} candidate external jobs...")
+    verified_ext: list[dict[str, Any]] = []
+    for e in dedup_raw_ext[:45]:
+        verdict = _ai_verify_job_match(
+            env=env,
+            title=e.get("title", ""),
+            company=e.get("company", ""),
+            description=e.get("description", ""),
+            salary_text=e.get("salary", ""),
+            exp_text=e.get("exp", ""),
+        )
+        if not verdict["is_match"]:
+            print(f"  [AI DROP] {e.get('title')} @ {e.get('company')} — {verdict['reason']}")
+            continue
+        print(f"  [AI KEEP {verdict['match_score']}%] {e.get('title')} @ {e.get('company')} ({verdict['exp_required']}) — {verdict['reason']}")
+        verified_ext.append({
+            "title": e["title"],
+            "company": e["company"],
+            "exp": verdict["exp_required"],
+            "source": e["source"],
+            "url": e["url"],
+            "score": verdict["match_score"],
+            "reason": verdict["reason"],
+        })
         if not dry_run:
-            _mark_reported_external(u, e["company"], e["title"], e["exp"], e["source"])
+            _mark_reported_external(e["url"], e["company"], e["title"], verdict["exp_required"], e["source"])
+
+    verified_ext.sort(key=lambda x: -int(x.get("score") or 0))
+    dedup_ext = verified_ext
 
     # ------------------------------------------------------------------
     # 5. Build, Save & Email Complete Run Report to Padavala Sai
