@@ -456,73 +456,230 @@ SCAN_FORM_JS = """() => {
 }"""
 
 
+SCAN_BUTTONS_JS = """() => {
+    const out = [];
+    const els = document.querySelectorAll('a[href], button, input[type="submit"], input[type="button"], [role="button"]');
+    let idx = 0;
+    for (const el of els) {
+        if (el.disabled) continue;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 12 || r.height < 12) continue;
+        const text = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        const href = el.getAttribute('href') || '';
+        const ph = el.getAttribute('data-ph-at-id') || el.getAttribute('data-automation-id') || el.getAttribute('data-testid') || '';
+        if (!text && !ph) continue;
+        if (text.length > 90) continue;
+        const tl = text.toLowerCase();
+        const interesting = (
+            /apply|accept|agree|cookie|continue|next|submit|proceed|guest|manual|start|begin|send|upload|save|confirm/.test(tl)
+            || /apply|submit|next|continue/.test(ph.toLowerCase())
+            || /apply/.test(href.toLowerCase())
+        );
+        if (!interesting) continue;
+        el.setAttribute('data-ext-btn-idx', String(idx));
+        out.push({ idx, tag: el.tagName.toLowerCase(), text, href: href.slice(0, 140), meta: ph });
+        idx++;
+        if (out.length >= 30) break;
+    }
+    return out;
+}"""
+
+
+async def _dismiss_cookie_banners(page: Page, on_log: LogCallback) -> None:
+    selectors = (
+        "#onetrust-accept-btn-handler",
+        "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+        "button[data-testid='accept-all']",
+        "button:has-text('Accept all')",
+        "button:has-text('Accept All')",
+        "button:has-text('Allow all cookies')",
+        "button:has-text('Accept cookies')",
+        "button:has-text('Accept Cookies')",
+        "button:has-text('I agree')",
+        "button:has-text('Got it')",
+    )
+    for frame in page.frames:
+        for sel in selectors:
+            try:
+                loc = frame.locator(sel).first
+                if await loc.is_visible(timeout=250):
+                    await loc.click(timeout=2000)
+                    await on_log("info", f"Dismissed cookie/consent banner ({sel}).")
+                    await asyncio.sleep(0.8)
+                    return
+            except Exception:
+                continue
+
+
+async def _wait_for_spa_ready(page: Page) -> None:
+    with suppress(Exception):
+        await page.wait_for_load_state("networkidle", timeout=7000)
+    await asyncio.sleep(1.5)
+
+
+async def _ask_gemini_next_action(
+    *,
+    page_url: str,
+    page_title: str,
+    body_snippet: str,
+    candidates: list[dict[str, Any]],
+    clicked_texts: list[str],
+    company: str,
+    job_title: str,
+) -> dict[str, Any]:
+    api_key = _read_env_value("GEMINI_API_KEY")
+    if not api_key or not candidates:
+        return {"action": "stop", "reason": "No Gemini key or actionable buttons"}
+    model = _read_env_value("GEMINI_MODEL") or "gemini-2.5-flash"
+
+    prompt = (
+        "You are an autonomous browser agent applying to a job online.\n"
+        f"Target: '{job_title or 'job'}' at '{company or 'company'}'.\n"
+        f"Current URL: {page_url}\n"
+        f"Page Title: {page_title}\n"
+        f"Already clicked (do NOT repeat unless necessary): {clicked_texts[-6:]}\n"
+        f"Page text excerpt: {body_snippet[:900]}\n"
+        f"Visible clickable elements (JSON): {json.dumps(candidates[:25], ensure_ascii=False)}\n\n"
+        "Pick the SINGLE best next action to progress toward completing & submitting the job application.\n"
+        "Prioritize: 1) Accept cookies if blocking, 2) 'Apply Now' / 'Apply for this job' / 'Apply manually' / 'Continue as guest', "
+        "3) 'Next' / 'Continue' / 'Save & Continue', 4) 'Submit Application'. "
+        "NEVER pick login/sign-in with LinkedIn/social, Share, Save Job, or Job Alerts.\n"
+        "Respond with STRICT JSON ONLY (no markdown):\n"
+        '{"action":"click","frame_idx":0,"idx":0,"reason":"short reason"} OR '
+        '{"action":"auth_required","reason":"..."} OR {"action":"captcha","reason":"..."} OR '
+        '{"action":"submitted","reason":"..."} OR {"action":"stop","reason":"..."}'
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
+    payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=14) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        raw = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+        m = re.search(r"\{[\s\S]*\}", raw)
+        if not m:
+            return {"action": "stop", "reason": "Unparseable AI action"}
+        return json.loads(m.group(0))
+    except Exception as exc:
+        return {"action": "stop", "reason": f"AI planner error: {exc}"}
+
+
 async def _upload_resume_if_present(page: Page, resume_path: Optional[str], on_log: LogCallback) -> bool:
     if not resume_path or not Path(resume_path).exists():
         return False
-    try:
-        file_inputs = page.locator('input[type="file"]')
-        count = await file_inputs.count()
-        for i in range(count):
-            inp = file_inputs.nth(i)
-            meta = await inp.evaluate(
-                """el => ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('accept') || '') + ' ' + (el.closest('div,label')?.innerText || '')).toLowerCase()"""
-            )
-            if any(k in meta for k in ("resume", "cv", "pdf", "doc", "attach", "upload")) or count == 1:
-                await inp.set_input_files(resume_path)
-                await on_log("success", f"Uploaded resume: {Path(resume_path).name}")
-                await asyncio.sleep(2.0)
-                return True
-    except Exception as exc:
-        await on_log("warn", f"Resume upload skipped: {exc}")
+    for frame in page.frames:
+        try:
+            file_inputs = frame.locator('input[type="file"]')
+            count = await file_inputs.count()
+            for i in range(count):
+                inp = file_inputs.nth(i)
+                meta = await inp.evaluate(
+                    """el => ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('accept') || '') + ' ' + (el.closest('div,label')?.innerText || '')).toLowerCase()"""
+                )
+                if any(k in meta for k in ("resume", "cv", "pdf", "doc", "attach", "upload")) or count == 1:
+                    await inp.set_input_files(resume_path)
+                    await on_log("success", f"Uploaded resume: {Path(resume_path).name}")
+                    await asyncio.sleep(2.0)
+                    return True
+        except Exception:
+            continue
     return False
 
 
-async def _click_apply_entry_if_needed(page: Page, on_log: LogCallback) -> None:
+async def _click_apply_entry_if_needed(page: Page, on_log: LogCallback) -> bool:
     """If the URL opened a job description page without form inputs, clicks the Apply button."""
     try:
-        has_inputs = await page.evaluate(
-            """() => document.querySelectorAll('input[type="text"], input[type="email"], input[type="file"], textarea').length >= 2"""
-        )
-        if has_inputs:
-            return
-        candidates = page.locator(
-            'a:has-text("Apply for this job"), button:has-text("Apply for this job"), '
-            'a:has-text("Apply Now"), button:has-text("Apply Now"), '
-            'a:has-text("Apply"), button:has-text("Apply")'
-        )
-        cnt = await candidates.count()
-        for i in range(min(cnt, 6)):
-            el = candidates.nth(i)
-            if not await el.is_visible(timeout=500):
-                continue
-            txt = (await el.inner_text(timeout=500)).strip().lower()
-            if "sign in" in txt or "linkedin" in txt:
-                continue
-            await on_log("info", f"Clicking '{txt[:40]}' to open application form...")
-            await el.click(timeout=5000)
-            await asyncio.sleep(2.5)
-            return
+        for frame in page.frames:
+            has_inputs = await frame.evaluate(
+                """() => document.querySelectorAll('input[type="text"], input[type="email"], input[type="file"], textarea').length >= 2"""
+            )
+            if has_inputs:
+                return False
+        selectors = [
+            'a[data-ph-at-id="apply-link"]',
+            'button[data-ph-at-id="apply-link"]',
+            '[data-automation-id*="apply" i]',
+            'a:has-text("Apply for this job")',
+            'button:has-text("Apply for this job")',
+            'a:has-text("Apply Now")',
+            'button:has-text("Apply Now")',
+            'a[href*="/apply" i]',
+            'button:has-text("Apply")',
+            'a:has-text("Apply")',
+        ]
+        for frame in page.frames:
+            for sel in selectors:
+                loc = frame.locator(sel)
+                cnt = await loc.count()
+                for i in range(min(cnt, 4)):
+                    el = loc.nth(i)
+                    try:
+                        if not await el.is_visible(timeout=400):
+                            continue
+                        txt = (await el.inner_text(timeout=400)).strip()
+                        tl = txt.lower()
+                        if any(bad in tl for bad in ("sign in", "linkedin", "alert", "save", "share", "filter")):
+                            continue
+                        if not txt and "apply" not in sel.lower():
+                            continue
+                        await on_log("info", f"Clicking '{(txt or sel)[:45]}' to open application form...")
+                        await el.click(timeout=5000)
+                        await asyncio.sleep(2.5)
+                        return True
+                    except Exception:
+                        continue
     except Exception:
         pass
+    return False
 
 
 async def _check_submitted_confirmation(page: Page) -> bool:
+    for frame in page.frames:
+        try:
+            body = (await frame.locator("body").inner_text(timeout=2500)).lower()
+            if any(
+                phrase in body
+                for phrase in (
+                    "application submitted",
+                    "thank you for applying",
+                    "thanks for applying",
+                    "we received your application",
+                    "application has been received",
+                    "successfully applied",
+                    "application complete",
+                )
+            ):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _switch_to_newest_page(page: Page, on_log: LogCallback) -> Page:
     try:
-        body = (await page.locator("body").inner_text(timeout=3000)).lower()
-        return any(
-            phrase in body
-            for phrase in (
-                "application submitted",
-                "thank you for applying",
-                "thanks for applying",
-                "we received your application",
-                "application has been received",
-                "successfully applied",
-                "application complete",
-            )
-        )
+        pages = [p for p in page.context.pages if p.url and p.url != "about:blank"]
+        if pages and pages[-1] is not page:
+            newest = pages[-1]
+            with suppress(Exception):
+                await newest.wait_for_load_state("domcontentloaded", timeout=15000)
+            await on_log("info", f"Switched to newly opened tab: {newest.url[:90]}")
+            return newest
     except Exception:
-        return False
+        pass
+    return page
 
 
 async def run_external_application(
@@ -548,6 +705,8 @@ async def run_external_application(
     profile = get_candidate_profile(role)
     resolved_resume = _materialize_resume(resume_path, resume_b64, resume_file_name)
     fields_audit: list[ExternalFieldAudit] = []
+    clicked_history: list[str] = []
+    resume_uploaded = False
 
     if platform == "workday":
         return {
@@ -559,21 +718,33 @@ async def run_external_application(
 
     page = await manager.get_page()
     await on_log("info", f"Opening {platform.upper()} portal: {job_url}")
-    await page.goto(job_url, wait_until="domcontentloaded", timeout=40000)
-    await asyncio.sleep(random.uniform(2.0, 3.5))
+    await page.goto(job_url, wait_until="domcontentloaded", timeout=45000)
+    await _wait_for_spa_ready(page)
+    await _dismiss_cookie_banners(page, on_log)
 
-    await _click_apply_entry_if_needed(page, on_log)
+    clicked_apply = await _click_apply_entry_if_needed(page, on_log)
+    if clicked_apply:
+        await _wait_for_spa_ready(page)
+        page = await _switch_to_newest_page(page, on_log)
+        await _dismiss_cookie_banners(page, on_log)
+        new_plat = detect_ats_platform(page.url or "")
+        if new_plat != platform:
+            platform = new_plat
+            await on_log("info", f"Detected redirected ATS platform: {platform.upper()} ({page.url[:80]})")
 
-    # Check if clicking Apply opened a new tab
-    if len(page.context.pages) > 1:
-        newest = page.context.pages[-1]
-        if newest.url and newest.url != "about:blank":
-            page = newest
-            await asyncio.sleep(1.5)
-
-    for step in range(1, 7):
+    for step in range(1, 11):
         if stop_event.is_set():
             return {"status": "stopped", "platform": platform, "fields": [f.model_dump() for f in fields_audit]}
+
+        page = await _switch_to_newest_page(page, on_log)
+        await _dismiss_cookie_banners(page, on_log)
+
+        if await _check_submitted_confirmation(page):
+            await on_log("success", f"Application confirmed submitted on {platform.upper()}!")
+            shot = await _screenshot_b64(page)
+            if shot:
+                await on_screenshot(shot)
+            return {"status": "submitted", "platform": platform, "fields": [f.model_dump() for f in fields_audit]}
 
         # Pause on login / OTP / CAPTCHA
         gate = await _detect_auth_or_captcha(page)
@@ -589,10 +760,12 @@ async def run_external_application(
             if stop_event.is_set():
                 return {"status": "stopped", "platform": platform, "fields": [f.model_dump() for f in fields_audit]}
             await on_status("running")
+            await _wait_for_spa_ready(page)
 
-        if step == 1:
+        if not resume_uploaded:
             uploaded = await _upload_resume_if_present(page, resolved_resume, on_log)
             if uploaded:
+                resume_uploaded = True
                 audit = ExternalFieldAudit(
                     field_label="Resume / CV Upload",
                     value=Path(resolved_resume or "resume.pdf").name,
@@ -603,12 +776,19 @@ async def run_external_application(
                 fields_audit.append(audit)
                 await on_field(audit)
 
-        raw_fields = await page.evaluate(SCAN_FORM_JS)
-        if not raw_fields and step == 1:
-            await _click_apply_entry_if_needed(page, on_log)
-            raw_fields = await page.evaluate(SCAN_FORM_JS)
+        # Scan main page AND every accessible iframe for form fields
+        target_frame = page.main_frame
+        raw_fields: list[dict[str, Any]] = []
+        for frame in page.frames:
+            try:
+                found = await frame.evaluate(SCAN_FORM_JS)
+                if found and len(found) > len(raw_fields):
+                    raw_fields = found
+                    target_frame = frame
+            except Exception:
+                continue
 
-        await on_log("info", f"Step {step}: found {len(raw_fields)} visible form field(s) on {platform.upper()}.")
+        await on_log("info", f"Step {step}: found {len(raw_fields)} visible form field(s) on {platform.upper()} ({page.url[:70]}).")
 
         had_unanswered_required = False
         for f in raw_fields:
@@ -620,7 +800,6 @@ async def run_external_application(
             f_options = f.get("options") or []
             existing_val = (f.get("value") or "").strip()
 
-            # Skip already pre-filled text fields
             if f_type in ("text", "email", "tel", "url", "number", "textarea") and existing_val:
                 continue
 
@@ -656,7 +835,7 @@ async def run_external_application(
             else:
                 await on_log("info", f"Filled ({src}): '{f_label[:55]}' → '{val[:45]}'")
 
-            loc = page.locator(f'[data-ext-idx="{f_idx}"]').first
+            loc = target_frame.locator(f'[data-ext-idx="{f_idx}"]').first
             try:
                 if f_type == "select":
                     val_low = val.lower()
@@ -666,7 +845,7 @@ async def run_external_application(
                 elif f_type == "radio":
                     r_name = f.get("name") or ""
                     if r_name:
-                        radios = page.locator(f'input[type="radio"][name="{r_name}"]')
+                        radios = target_frame.locator(f'input[type="radio"][name="{r_name}"]')
                         r_cnt = await radios.count()
                         val_low = val.lower()
                         for ri in range(r_cnt):
@@ -689,10 +868,72 @@ async def run_external_application(
         if shot:
             await on_screenshot(shot)
 
-        # Check for Next/Continue vs Submit button
-        nav_btn = await page.evaluate(
+        # If NO form fields on this page, let Gemini AI navigate to the next step (e.g. Apply Now / Continue / Guest)!
+        if not raw_fields and use_ai:
+            all_candidates: list[dict[str, Any]] = []
+            frames_list = list(page.frames)
+            for fi, fr in enumerate(frames_list):
+                try:
+                    btns = await fr.evaluate(SCAN_BUTTONS_JS)
+                    for b in btns:
+                        all_candidates.append({**b, "frame_idx": fi})
+                except Exception:
+                    continue
+            body_excerpt = ""
+            with suppress(Exception):
+                body_excerpt = (await page.locator("body").inner_text(timeout=2500)).strip()
+            page_title = ""
+            with suppress(Exception):
+                page_title = await page.title()
+
+            decision = await _ask_gemini_next_action(
+                page_url=page.url or "",
+                page_title=page_title,
+                body_snippet=body_excerpt,
+                candidates=all_candidates,
+                clicked_texts=clicked_history,
+                company=company,
+                job_title=job_title,
+            )
+            act = decision.get("action")
+            if act == "click":
+                fi = int(decision.get("frame_idx", 0))
+                bi = int(decision.get("idx", -1))
+                picked = next((c for c in all_candidates if c["frame_idx"] == fi and c["idx"] == bi), None)
+                if picked and fi < len(frames_list):
+                    label = picked.get("text") or picked.get("meta") or "button"
+                    clicked_history.append(label)
+                    await on_log("info", f"AI Navigator clicking '{label[:50]}' — {decision.get('reason', '')}")
+                    with suppress(Exception):
+                        await frames_list[fi].locator(f'[data-ext-btn-idx="{bi}"]').first.click(timeout=6000)
+                    await _wait_for_spa_ready(page)
+                    page = await _switch_to_newest_page(page, on_log)
+                    new_plat = detect_ats_platform(page.url or "")
+                    if new_plat != platform:
+                        platform = new_plat
+                        await on_log("info", f"Detected redirected ATS platform: {platform.upper()}")
+                    continue
+            elif act == "submitted":
+                await on_log("success", f"AI confirmed submission: {decision.get('reason', '')}")
+                return {"status": "submitted", "platform": platform, "fields": [f.model_dump() for f in fields_audit]}
+            elif act in ("auth_required", "captcha"):
+                await on_status("paused_auth")
+                await on_log("warn", f"AI detected {act} ({decision.get('reason', '')}) — complete it in Chromium, then click Resume.")
+                resume_event.clear()
+                while not resume_event.is_set() and not stop_event.is_set():
+                    await asyncio.sleep(1.0)
+                if stop_event.is_set():
+                    return {"status": "stopped", "platform": platform, "fields": [f.model_dump() for f in fields_audit]}
+                await on_status("running")
+                continue
+            else:
+                await on_log("warn", f"AI Navigator paused: {decision.get('reason', 'no clear next button')}")
+                return {"status": "ready_review", "platform": platform, "fields": [f.model_dump() for f in fields_audit]}
+
+        # Check for Next/Continue vs Submit button inside target_frame (iframe-safe!)
+        nav_btn = await target_frame.evaluate(
             """() => {
-                const btns = Array.from(document.querySelectorAll('button, input[type="submit"]'));
+                const btns = Array.from(document.querySelectorAll('button, input[type="submit"], a[role="button"]'));
                 let submitInfo = null;
                 let nextInfo = null;
                 for (const b of btns) {
@@ -700,7 +941,7 @@ async def run_external_application(
                     const r = b.getBoundingClientRect();
                     if (r.width === 0 || r.height === 0) continue;
                     const t = (b.innerText || b.value || '').trim().toLowerCase();
-                    if (t === 'submit' || t.includes('submit application') || t.includes('send application')) {
+                    if (t === 'submit' || t.includes('submit application') || t.includes('send application') || t === 'apply') {
                         submitInfo = { kind: 'submit', text: (b.innerText || b.value || '').trim() };
                     } else if (t === 'next' || t === 'continue' || t.includes('save and continue') || t.includes('save & continue')) {
                         nextInfo = { kind: 'next', text: (b.innerText || b.value || '').trim() };
@@ -709,6 +950,40 @@ async def run_external_application(
                 return nextInfo || submitInfo;
             }"""
         )
+
+        if not nav_btn and use_ai:
+            all_btns: list[dict[str, Any]] = []
+            frames_list = list(page.frames)
+            for fi, fr in enumerate(frames_list):
+                try:
+                    for b in await fr.evaluate(SCAN_BUTTONS_JS):
+                        all_btns.append({**b, "frame_idx": fi})
+                except Exception:
+                    continue
+            body_excerpt = ""
+            with suppress(Exception):
+                body_excerpt = (await page.locator("body").inner_text(timeout=2000)).strip()
+            decision = await _ask_gemini_next_action(
+                page_url=page.url or "",
+                page_title="",
+                body_snippet=body_excerpt,
+                candidates=all_btns,
+                clicked_texts=clicked_history,
+                company=company,
+                job_title=job_title,
+            )
+            if decision.get("action") == "click":
+                fi = int(decision.get("frame_idx", 0))
+                bi = int(decision.get("idx", -1))
+                picked = next((c for c in all_btns if c["frame_idx"] == fi and c["idx"] == bi), None)
+                if picked and fi < len(frames_list):
+                    label = picked.get("text") or picked.get("meta") or "button"
+                    clicked_history.append(label)
+                    await on_log("info", f"AI Navigator clicking '{label[:50]}' — {decision.get('reason', '')}")
+                    with suppress(Exception):
+                        await frames_list[fi].locator(f'[data-ext-btn-idx="{bi}"]').first.click(timeout=6000)
+                    await _wait_for_spa_ready(page)
+                    continue
 
         if not nav_btn:
             await on_log("info", "No Next or Submit button detected; stopping for manual review.")
@@ -721,8 +996,8 @@ async def run_external_application(
         if nav_btn["kind"] == "next":
             await on_log("info", f"Advancing step via '{nav_btn['text']}'...")
             with suppress(Exception):
-                await page.locator(f'button:has-text("{nav_btn["text"]}"), input[value="{nav_btn["text"]}"]').first.click(timeout=6000)
-            await asyncio.sleep(random.uniform(2.0, 3.0))
+                await target_frame.locator(f'button:has-text("{nav_btn["text"]}"), input[value="{nav_btn["text"]}"]').first.click(timeout=6000)
+            await _wait_for_spa_ready(page)
             continue
 
         # Final Submit step
@@ -748,7 +1023,7 @@ async def run_external_application(
 
         await on_log("info", f"Clicking final '{nav_btn['text']}'...")
         try:
-            await page.locator(f'button:has-text("{nav_btn["text"]}"), input[value="{nav_btn["text"]}"]').first.click(timeout=8000)
+            await target_frame.locator(f'button:has-text("{nav_btn["text"]}"), input[value="{nav_btn["text"]}"]').first.click(timeout=8000)
         except Exception as exc:
             await on_log("error", f"Could not click Submit: {exc}")
             return {
