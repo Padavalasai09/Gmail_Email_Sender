@@ -21,6 +21,9 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from models import (
     CandidateProfile,
     ContactResult,
+    ExternalApplicationRecord,
+    ExternalApplyStartRequest,
+    ExternalFieldAudit,
     FreshJobResult,
     FreshJobRunDetail,
     FreshJobRunSummary,
@@ -63,13 +66,20 @@ from naukri_automator import (
     refresh_naukri_profile,
     run_naukri_scrape_and_apply,
 )
+from external_applier import (
+    ExternalBrowserManager,
+    detect_ats_platform,
+    run_external_application,
+)
 from fresh_jobs_scraper import list_fresh_job_sources, run_fresh_jobs_scan
 from storage import (
     append_log,
+    create_external_app,
     create_fresh_job_run,
     create_naukri_run,
     create_run,
     create_workday_app,
+    delete_external_app,
     delete_fresh_job_run,
     delete_naukri_application,
     delete_naukri_run,
@@ -88,6 +98,7 @@ from storage import (
     export_saved_posts_json,
     find_existing_workday_app,
     get_candidate_profile,
+    get_external_app,
     get_fresh_job_run,
     get_naukri_run,
     get_run,
@@ -95,6 +106,7 @@ from storage import (
     init_db,
     list_applied_naukri_job_ids,
     list_candidate_profiles,
+    list_external_apps,
     list_fresh_job_runs,
     list_naukri_applications,
     list_naukri_runs,
@@ -105,6 +117,7 @@ from storage import (
     list_visited_links,
     list_workday_apps,
     mark_link_visited,
+    update_external_app,
     update_fresh_job_run,
     update_naukri_run,
     update_run,
@@ -155,10 +168,12 @@ class ActiveJob:
 browser_manager = BrowserManager()
 workday_browser_manager = WorkdayBrowserManager()
 naukri_browser_manager = NaukriBrowserManager()
+external_browser_manager = ExternalBrowserManager()
 active_jobs: dict[str, ActiveJob] = {}
 current_job_id: Optional[str] = None
 active_workday_jobs: dict[str, "ActiveWorkdayJob"] = {}
 active_naukri_runs: dict[str, "ActiveNaukriRun"] = {}
+active_external_jobs: dict[str, "ActiveExternalJob"] = {}
 
 
 @dataclass
@@ -221,6 +236,7 @@ async def lifespan(_app: FastAPI):
         await browser_manager.shutdown()
         await workday_browser_manager.shutdown()
         await naukri_browser_manager.shutdown()
+        await external_browser_manager.shutdown()
 
 
 app = FastAPI(
@@ -1932,6 +1948,229 @@ async def get_common_naukri_qa(role: str = Query(default="data-engineer")) -> li
             "answer": match.answer if match else "",
         })
     return out
+
+
+# ---------------------------------------------------------------------------
+# Universal External Auto-Apply Endpoints
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ActiveExternalJob:
+    app_id: str
+    request: ExternalApplyStartRequest
+    status: str = "running"
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    resume_event: asyncio.Event = field(default_factory=asyncio.Event)
+    subscribers: list[asyncio.Queue[Optional[dict[str, Any]]]] = field(default_factory=list)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    fields: list[ExternalFieldAudit] = field(default_factory=list)
+    task: Optional[asyncio.Task[None]] = None
+    finished: bool = False
+
+    def publish(self, event_name: str, data: dict[str, Any]) -> None:
+        envelope = {"event": event_name, "data": data}
+        self.history.append(envelope)
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(envelope)
+            except asyncio.QueueFull:
+                pass
+
+    def close_streams(self) -> None:
+        self.finished = True
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+
+async def _execute_external_task(job: ActiveExternalJob) -> None:
+    app_id = job.app_id
+    req = job.request
+
+    async def on_log(level: str, message: str) -> None:
+        entry = LogEntry(level=level, message=message, timestamp=utc_now_iso())
+        update_external_app(app_id, log_entry=entry)
+        job.publish("log", entry.model_dump())
+
+    async def on_field(audit: ExternalFieldAudit) -> None:
+        job.fields.append(audit)
+        update_external_app(app_id, fields=job.fields)
+        job.publish("field", audit.model_dump())
+
+    async def on_screenshot(b64: str) -> None:
+        update_external_app(app_id, latest_screenshot_b64=b64)
+        job.publish("screenshot", {"image_b64": b64})
+
+    async def on_status(new_status: str) -> None:
+        job.status = new_status
+        update_external_app(app_id, status=new_status)
+        job.publish("status", {"app_id": app_id, "status": new_status})
+
+    try:
+        result = await run_external_application(
+            manager=external_browser_manager,
+            job_url=req.job_url,
+            role=req.role,
+            company=req.company,
+            job_title=req.job_title,
+            resume_path=req.resume_path,
+            resume_b64=req.resume_b64,
+            resume_file_name=req.resume_file_name,
+            auto_submit=req.auto_submit,
+            use_ai=req.use_ai,
+            stop_event=job.stop_event,
+            resume_event=job.resume_event,
+            on_log=on_log,
+            on_field=on_field,
+            on_screenshot=on_screenshot,
+            on_status=on_status,
+        )
+        final_status = result.get("status", "ready_review")
+        finished_at = utc_now_iso()
+        job.status = final_status
+        update_external_app(
+            app_id,
+            status=final_status,
+            platform=result.get("platform"),
+            error_message=result.get("error_message"),
+            finished_at=finished_at,
+        )
+        job.publish(
+            "done",
+            {
+                "app_id": app_id,
+                "status": final_status,
+                "platform": result.get("platform"),
+                "error_message": result.get("error_message"),
+                "finished_at": finished_at,
+            },
+        )
+    except Exception as exc:
+        finished_at = utc_now_iso()
+        job.status = "error"
+        update_external_app(app_id, status="error", error_message=str(exc), finished_at=finished_at)
+        await on_log("error", f"External apply failed: {exc}")
+        job.publish("done", {"app_id": app_id, "status": "error", "error_message": str(exc), "finished_at": finished_at})
+    finally:
+        job.close_streams()
+
+
+@app.post("/api/external/apply/start", response_model=ExternalApplicationRecord)
+async def start_external_apply(payload: ExternalApplyStartRequest) -> ExternalApplicationRecord:
+    platform = detect_ats_platform(payload.job_url)
+    app_id = uuid.uuid4().hex
+    rec = create_external_app(
+        app_id=app_id,
+        job_url=payload.job_url.strip(),
+        platform=platform,
+        company=payload.company.strip(),
+        job_title=payload.job_title.strip(),
+        role=payload.role,
+    )
+    job = ActiveExternalJob(app_id=app_id, request=payload)
+    active_external_jobs[app_id] = job
+    job.task = asyncio.create_task(_execute_external_task(job))
+    return rec
+
+
+@app.post("/api/external/apply/stop/{app_id}")
+async def stop_external_apply(app_id: str) -> dict[str, str]:
+    job = active_external_jobs.get(app_id)
+    if not job or job.finished:
+        existing = get_external_app(app_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="External application not found.")
+        return {"app_id": app_id, "status": existing.status}
+    job.stop_event.set()
+    job.resume_event.set()
+    return {"app_id": app_id, "status": "stopping"}
+
+
+@app.post("/api/external/apply/resume/{app_id}")
+async def resume_external_apply(app_id: str) -> dict[str, str]:
+    job = active_external_jobs.get(app_id)
+    if not job or job.finished:
+        raise HTTPException(status_code=404, detail="Active external application not found.")
+    job.resume_event.set()
+    return {"app_id": app_id, "status": "resuming"}
+
+
+@app.get("/api/external/apply/stream/{app_id}")
+async def stream_external_apply(app_id: str):
+    job = active_external_jobs.get(app_id)
+    if not job:
+        rec = get_external_app(app_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="External application not found.")
+
+        async def replay():
+            for log in rec.logs:
+                yield _format_sse("log", log.model_dump())
+            for fld in rec.fields:
+                yield _format_sse("field", fld.model_dump())
+            if rec.latest_screenshot_b64:
+                yield _format_sse("screenshot", {"image_b64": rec.latest_screenshot_b64})
+            yield _format_sse(
+                "done",
+                {"app_id": rec.app_id, "status": rec.status, "platform": rec.platform, "finished_at": rec.finished_at},
+            )
+
+        return StreamingResponse(
+            replay(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=400)
+    snapshot = list(job.history)
+    is_finished = job.finished
+    if not is_finished:
+        job.subscribers.append(queue)
+
+    async def gen():
+        try:
+            for item in snapshot:
+                yield _format_sse(item["event"], item["data"])
+            if is_finished:
+                return
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    break
+                yield _format_sse(item["event"], item["data"])
+        finally:
+            if queue in job.subscribers:
+                job.subscribers.remove(queue)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/external/applications", response_model=list[ExternalApplicationRecord])
+async def get_external_applications() -> list[ExternalApplicationRecord]:
+    return list_external_apps()
+
+
+@app.delete("/api/external/applications/{app_id}")
+async def remove_external_application(app_id: str) -> dict[str, Any]:
+    job = active_external_jobs.get(app_id)
+    if job and not job.finished:
+        raise HTTPException(status_code=409, detail="Stop the active external application before deleting it.")
+    deleted = delete_external_app(app_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="External application not found.")
+    active_external_jobs.pop(app_id, None)
+    return {"deleted": True, "app_id": app_id}
 
 
 if __name__ == "__main__":

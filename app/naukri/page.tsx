@@ -7,7 +7,31 @@ import WorkspaceNav from "@/app/components/workspace-nav";
 type NaukriApplyMode = "scrape_only" | "review" | "auto_direct";
 type WorkplaceType = "remote" | "hybrid" | "wfo";
 type ExpFilterMode = "exclude-over" | "strict" | "include-unspecified";
-type JobTab = "matched" | "applied" | "review" | "external" | "skipped" | "history" | "qa";
+type JobTab = "matched" | "applied" | "review" | "external" | "skipped" | "history" | "qa" | "ext_runner";
+
+type ExternalFieldAudit = {
+  field_label: string;
+  value: string;
+  source: string;
+  field_type: string;
+  needs_review: boolean;
+};
+
+type ExternalAppRecord = {
+  app_id: string;
+  job_url: string;
+  platform: string;
+  company: string;
+  job_title: string;
+  role: string;
+  status: string;
+  fields: ExternalFieldAudit[];
+  logs: LogEntry[];
+  latest_screenshot_b64: string | null;
+  error_message: string | null;
+  started_at: string;
+  finished_at: string | null;
+};
 
 type QaEntry = {
   id: number;
@@ -175,7 +199,19 @@ export default function NaukriPage() {
   const [newQaQ, setNewQaQ] = useState("");
   const [newQaA, setNewQaA] = useState("");
   const [savingQaKey, setSavingQaKey] = useState<string | null>(null);
+  const [extUrl, setExtUrl] = useState("");
+  const [extCompany, setExtCompany] = useState("");
+  const [extTitle, setExtTitle] = useState("");
+  const [extAutoSubmit, setExtAutoSubmit] = useState(true);
+  const [extApps, setExtApps] = useState<ExternalAppRecord[]>([]);
+  const [activeExtId, setActiveExtId] = useState<string | null>(null);
+  const [extStatus, setExtStatus] = useState("idle");
+  const [extFields, setExtFields] = useState<ExternalFieldAudit[]>([]);
+  const [extLogs, setExtLogs] = useState<LogEntry[]>([]);
+  const [extShot, setExtShot] = useState<string | null>(null);
+  const [isStartingExt, setIsStartingExt] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const extEsRef = useRef<EventSource | null>(null);
   const [runStatus, setRunStatus] = useState<string>("idle");
   const [jobs, setJobs] = useState<NaukriJobItem[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -238,6 +274,16 @@ export default function NaukriPage() {
     } catch {}
   }, [candidateRole]);
 
+  const fetchExternalApps = useCallback(async () => {
+    try {
+      const res = await fetch("/api/external/applications", { cache: "no-store" });
+      if (res.ok) {
+        const list = (await res.json()) as ExternalAppRecord[];
+        if (Array.isArray(list)) setExtApps(list);
+      }
+    } catch {}
+  }, []);
+
   const fetchHistory = useCallback(async () => {
     try {
       const [rRes, aRes] = await Promise.all([
@@ -259,14 +305,16 @@ export default function NaukriPage() {
     void fetchSession();
     void fetchHistory();
     void fetchQa();
+    void fetchExternalApps();
     const timer = window.setInterval(() => {
       void fetchSession();
     }, 15_000);
     return () => {
       window.clearInterval(timer);
       closeStream();
+      extEsRef.current?.close();
     };
-  }, [closeStream, fetchHistory, fetchQa, fetchSession]);
+  }, [closeStream, fetchExternalApps, fetchHistory, fetchQa, fetchSession]);
 
   useEffect(() => {
     if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
@@ -519,6 +567,106 @@ export default function NaukriPage() {
       setQaEntries((prev) => prev.filter((x) => x.id !== entryId));
       await fetchQa();
     }
+  }
+
+  function attachExtStream(appId: string) {
+    extEsRef.current?.close();
+    const es = new EventSource(`/api/external/apply/stream/${encodeURIComponent(appId)}`);
+    extEsRef.current = es;
+    es.addEventListener("log", (ev) => {
+      try {
+        const entry = JSON.parse((ev as MessageEvent).data) as LogEntry;
+        setExtLogs((prev) => [...prev.slice(-200), entry]);
+      } catch {}
+    });
+    es.addEventListener("field", (ev) => {
+      try {
+        const fld = JSON.parse((ev as MessageEvent).data) as ExternalFieldAudit;
+        setExtFields((prev) => [...prev, fld]);
+      } catch {}
+    });
+    es.addEventListener("screenshot", (ev) => {
+      try {
+        const d = JSON.parse((ev as MessageEvent).data) as { image_b64?: string };
+        if (d.image_b64) setExtShot(d.image_b64);
+      } catch {}
+    });
+    es.addEventListener("status", (ev) => {
+      try {
+        const d = JSON.parse((ev as MessageEvent).data) as { status?: string };
+        if (d.status) setExtStatus(d.status);
+      } catch {}
+    });
+    es.addEventListener("done", (ev) => {
+      try {
+        const d = JSON.parse((ev as MessageEvent).data) as { status?: string; error_message?: string };
+        if (d.status) setExtStatus(d.status);
+        if (d.error_message) setNotice({ type: "error", text: d.error_message });
+      } catch {}
+      void fetchExternalApps();
+      void fetchQa();
+      es.close();
+      if (extEsRef.current === es) extEsRef.current = null;
+    });
+  }
+
+  async function startExternalApply(url: string, company = "", title = "") {
+    const cleanUrl = url.trim();
+    if (!cleanUrl) {
+      setNotice({ type: "error", text: "Paste a valid external job URL." });
+      return;
+    }
+    setActiveTab("ext_runner");
+    setExtUrl(cleanUrl);
+    setExtCompany(company);
+    setExtTitle(title);
+    setIsStartingExt(true);
+    setExtFields([]);
+    setExtLogs([]);
+    setExtShot(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/external/apply/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          job_url: cleanUrl,
+          company,
+          job_title: title,
+          role: candidateRole,
+          auto_submit: extAutoSubmit,
+          use_ai: useAiForUnknown,
+        }),
+      });
+      const data = (await res.json()) as ExternalAppRecord & { error?: string; detail?: string };
+      if (!res.ok || !data.app_id) {
+        throw new Error(data.error || data.detail || "Could not start external auto-apply.");
+      }
+      setActiveExtId(data.app_id);
+      setExtStatus("running");
+      attachExtStream(data.app_id);
+      setNotice({ type: "info", text: `Started external auto-apply on ${data.platform.toUpperCase()} portal (shared Q&A + Gemini auto-save active).` });
+      void fetchExternalApps();
+    } catch (err) {
+      setNotice({ type: "error", text: err instanceof Error ? err.message : "External apply failed." });
+    } finally {
+      setIsStartingExt(false);
+    }
+  }
+
+  async function handleStopExt() {
+    if (!activeExtId) return;
+    await fetch(`/api/external/apply/stop/${encodeURIComponent(activeExtId)}`, { method: "POST" });
+  }
+
+  async function handleResumeExt() {
+    if (!activeExtId) return;
+    await fetch(`/api/external/apply/resume/${encodeURIComponent(activeExtId)}`, { method: "POST" });
+  }
+
+  async function handleDeleteExt(appId: string) {
+    const res = await fetch(`/api/external/applications/${encodeURIComponent(appId)}`, { method: "DELETE" });
+    if (res.ok) setExtApps((prev) => prev.filter((x) => x.app_id !== appId));
   }
 
   function toggleWorkplace(wp: WorkplaceType) {
@@ -882,9 +1030,120 @@ export default function NaukriPage() {
             <button type="button" className={activeTab === "qa" ? "is-active" : ""} onClick={() => { setActiveTab("qa"); void fetchQa(); }}>
               Q&amp;A Memory ({qaEntries.length})
             </button>
+            <button type="button" className={activeTab === "ext_runner" ? "is-active" : ""} onClick={() => { setActiveTab("ext_runner"); void fetchExternalApps(); }}>
+              External Auto-Apply ({extApps.length})
+            </button>
           </div>
 
-          {activeTab === "qa" ? (
+          {activeTab === "ext_runner" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div>
+                <h4 style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 800, color: "#0f172a" }}>
+                  Universal External Career Site Auto-Apply
+                </h4>
+                <p className="nk-sub" style={{ marginBottom: 12 }}>
+                  Paste ANY external job link (Greenhouse, Lever, Ashby, SmartRecruiters, Workable, or company careers site). It auto-uploads your saved role resume, fills from <strong>Q&amp;A Memory → Profile → Gemini</strong> (auto-saving new Gemini drafts into Q&amp;A Memory), and pauses cleanly for any OTP/CAPTCHA/login.
+                </p>
+                <div className="nk-row-3" style={{ marginBottom: 10 }}>
+                  <div className="nk-field" style={{ gridColumn: "span 2", marginBottom: 0 }}>
+                    <label>External Job Application URL</label>
+                    <input value={extUrl} onChange={(e) => setExtUrl(e.target.value)} placeholder="https://boards.greenhouse.io/... or https://jobs.lever.co/..." />
+                  </div>
+                  <div className="nk-field" style={{ marginBottom: 0 }}>
+                    <label>Company (optional)</label>
+                    <input value={extCompany} onChange={(e) => setExtCompany(e.target.value)} placeholder="e.g., Razorpay" />
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600 }}>
+                    <input type="checkbox" checked={extAutoSubmit} onChange={(e) => setExtAutoSubmit(e.target.checked)} />
+                    Auto-Submit (pauses only on CAPTCHA/login or missing required field)
+                  </label>
+                  <button
+                    type="button"
+                    className="nk-btn-primary"
+                    disabled={isStartingExt || extStatus === "running" || extStatus === "paused_auth" || isOffline}
+                    onClick={() => void startExternalApply(extUrl, extCompany, extTitle)}
+                  >
+                    {isStartingExt ? "Launching..." : "Auto-Apply External URL"}
+                  </button>
+                  {extStatus === "paused_auth" && (
+                    <button type="button" className="nk-btn-glow" onClick={() => void handleResumeExt()}>Resume</button>
+                  )}
+                  {(extStatus === "running" || extStatus === "paused_auth") && (
+                    <button type="button" className="nk-btn-danger" onClick={() => void handleStopExt()}>Stop</button>
+                  )}
+                  <span className={`nk-status-pill is-${extStatus}`}>
+                    {extStatus === "idle" ? "Ready" : extStatus.replace("_", " ")}
+                  </span>
+                </div>
+
+                {(extShot || extLogs.length > 0 || extFields.length > 0) && (
+                  <div className="nk-grid" style={{ marginBottom: 12 }}>
+                    <div className="nk-table-wrap" style={{ border: "1px solid #e2e8f0", borderRadius: 12, padding: 10 }}>
+                      <strong style={{ display: "block", fontSize: 12, marginBottom: 6 }}>Filled Fields Audit ({extFields.length})</strong>
+                      <table className="nk-table">
+                        <thead><tr><th>Field</th><th>Value</th><th>Source</th></tr></thead>
+                        <tbody>
+                          {extFields.length === 0 ? (
+                            <tr><td colSpan={3} className="nk-empty-cell">Scanning form fields...</td></tr>
+                          ) : (
+                            extFields.map((f, i) => (
+                              <tr key={`${f.field_label}-${i}`}>
+                                <td><strong>{f.field_label}</strong></td>
+                                <td>{f.value || <em style={{ color: "#94a3b8" }}>skipped</em>}</td>
+                                <td><span className={`nk-ans-chip ${f.needs_review ? "is-review" : ""}`}>{f.source}</span></td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div>
+                      {extShot && <img src={`data:image/jpeg;base64,${extShot}`} alt="External portal preview" className="nk-shot" />}
+                      <div className="nk-logbox" style={{ height: 150 }}>
+                        {extLogs.map((l, i) => (
+                          <div key={`${l.timestamp}-${i}`} className={`nk-log is-${l.level}`}>
+                            <span>[{l.timestamp.slice(11, 19)}]</span> {l.message}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <h4 style={{ margin: "12px 0 8px", fontSize: 14, fontWeight: 800, color: "#0f172a" }}>
+                  External Application History ({extApps.length})
+                </h4>
+                <div className="nk-table-wrap">
+                  <table className="nk-table">
+                    <thead><tr><th>Platform</th><th>Company / Role</th><th>Status</th><th>Fields</th><th>Actions</th></tr></thead>
+                    <tbody>
+                      {extApps.length === 0 ? (
+                        <tr><td colSpan={5} className="nk-empty-cell">No external auto-apply runs yet. Click &quot;Auto-Apply External&quot; on any saved job or paste a URL above.</td></tr>
+                      ) : (
+                        extApps.map((e) => (
+                          <tr key={e.app_id}>
+                            <td><span className="nk-skill">{e.platform}</span></td>
+                            <td>
+                              <strong>{e.job_title || e.company || "External Role"}</strong>
+                              <div className="nk-sub">{e.company} • {formatTime(e.started_at)}</div>
+                            </td>
+                            <td><span className={`nk-badge is-${e.status}`}>{e.status.replace("_", " ")}</span></td>
+                            <td>{e.fields.length}</td>
+                            <td className="nk-cell-actions">
+                              <a href={e.job_url} target="_blank" rel="noreferrer" className="nk-link">Open Link</a>
+                              <button type="button" className="nk-del" onClick={() => void handleDeleteExt(e.app_id)}>Delete</button>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          ) : activeTab === "qa" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
               <div>
                 <h4 style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 800, color: "#0f172a" }}>
@@ -1064,6 +1323,16 @@ export default function NaukriPage() {
                               Workday Auto-Fill
                             </Link>
                           )}
+                          {a.apply_type === "external" && a.external_url && (
+                            <button
+                              type="button"
+                              className="nk-link-accent"
+                              style={{ background: "none", border: 0, padding: 0, cursor: "pointer" }}
+                              onClick={() => void startExternalApply(a.external_url || "", a.company, a.title)}
+                            >
+                              Auto-Apply External
+                            </button>
+                          )}
                           <button type="button" className="nk-del" onClick={() => handleDeleteApp(a.naukri_job_id)}>Remove</button>
                         </td>
                       </tr>
@@ -1126,7 +1395,17 @@ export default function NaukriPage() {
                             </Link>
                           )}
                           {j.external_url && j.apply_type !== "workday" && (
-                            <a href={j.external_url} target="_blank" rel="noreferrer" className="nk-link">External Link</a>
+                            <>
+                              <button
+                                type="button"
+                                className="nk-link-accent"
+                                style={{ background: "none", border: 0, padding: 0, cursor: "pointer" }}
+                                onClick={() => void startExternalApply(j.external_url || "", j.company, j.title)}
+                              >
+                                Auto-Apply External
+                              </button>
+                              <a href={j.external_url} target="_blank" rel="noreferrer" className="nk-link">Open Link</a>
+                            </>
                           )}
                         </td>
                       </tr>

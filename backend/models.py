@@ -674,3 +674,43 @@ class NaukriApplicationRecord(BaseModel):
 class NaukriProfileRefreshRequest(BaseModel):
     resume_path: Optional[str] = None
     toggle_headline_period: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Universal External Auto-Apply Models
+# ---------------------------------------------------------------------------
+
+class ExternalFieldAudit(BaseModel):
+    field_label: str
+    value: str = ""
+    source: str = "profile"  # profile | qa_memory | ai_draft | resume | manual
+    field_type: str = "text"
+    needs_review: bool = False
+
+
+class ExternalApplyStartRequest(BaseModel):
+    job_url: str = Field(..., min_length=8, max_length=2000)
+    company: str = Field(default="", max_length=200)
+    job_title: str = Field(default="", max_length=200)
+    role: str = Field(default="data-engineer", max_length=40)
+    resume_path: Optional[str] = None
+    resume_b64: Optional[str] = None
+    resume_file_name: Optional[str] = None
+    auto_submit: bool = Field(default=True)
+    use_ai: bool = Field(default=True)
+
+
+class ExternalApplicationRecord(BaseModel):
+    app_id: str
+    job_url: str
+    platform: str = "generic"
+    company: str = ""
+    job_title: str = ""
+    role: str = "data-engineer"
+    status: str = "running"  # running | paused_auth | ready_review | submitted | handoff_workday | stopped | error
+    fields: list[ExternalFieldAudit] = Field(default_factory=list)
+    logs: list[LogEntry] = Field(default_factory=list)
+    latest_screenshot_b64: Optional[str] = None
+    error_message: Optional[str] = None
+    started_at: str
+    finished_at: Optional[str] = None

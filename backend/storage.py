@@ -14,6 +14,8 @@ from models import (
     CandidateProfile,
     ContactResult,
     EducationEntry,
+    ExternalApplicationRecord,
+    ExternalFieldAudit,
     FreshJobResult,
     FreshJobRunDetail,
     FreshJobRunSummary,
@@ -299,6 +301,22 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS external_applications (
+                app_id TEXT PRIMARY KEY,
+                job_url TEXT NOT NULL,
+                platform TEXT NOT NULL DEFAULT 'generic',
+                company TEXT NOT NULL DEFAULT '',
+                job_title TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'data-engineer',
+                status TEXT NOT NULL DEFAULT 'running',
+                fields_json TEXT NOT NULL DEFAULT '[]',
+                logs_json TEXT NOT NULL DEFAULT '[]',
+                latest_screenshot_b64 TEXT,
+                error_message TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_contacts_job_id ON contacts(job_id);
             CREATE INDEX IF NOT EXISTS idx_post_results_job_id ON post_results(job_id);
             CREATE INDEX IF NOT EXISTS idx_job_results_job_id ON job_results(job_id);
@@ -350,6 +368,16 @@ def init_db() -> None:
                 finished_at = COALESCE(finished_at, ?),
                 error_message = COALESCE(error_message, 'Server restarted before Naukri run finished.')
             WHERE status IN ('running', 'paused_login', 'paused_review')
+            """,
+            (utc_now_iso(),),
+        )
+        conn.execute(
+            """
+            UPDATE external_applications
+            SET status = 'stopped',
+                finished_at = COALESCE(finished_at, ?),
+                error_message = COALESCE(error_message, 'Server restarted before external apply finished.')
+            WHERE status IN ('running', 'paused_auth')
             """,
             (utc_now_iso(),),
         )
@@ -2142,5 +2170,116 @@ def get_naukri_run(run_id: str) -> Optional[NaukriRunDetail]:
 def delete_naukri_run(run_id: str) -> bool:
     with _connect() as conn:
         cursor = conn.execute("DELETE FROM naukri_runs WHERE run_id = ?", (run_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Universal External Auto-Apply Storage
+# ---------------------------------------------------------------------------
+
+def _row_to_external_app(row: sqlite3.Row) -> ExternalApplicationRecord:
+    fields = [ExternalFieldAudit(**x) for x in _safe_json_list(row["fields_json"]) if isinstance(x, dict)]
+    logs = [LogEntry(**x) for x in _safe_json_list(row["logs_json"]) if isinstance(x, dict)]
+    return ExternalApplicationRecord(
+        app_id=row["app_id"],
+        job_url=row["job_url"],
+        platform=row["platform"],
+        company=row["company"],
+        job_title=row["job_title"],
+        role=row["role"],
+        status=row["status"],
+        fields=fields,
+        logs=logs,
+        latest_screenshot_b64=row["latest_screenshot_b64"],
+        error_message=row["error_message"],
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+    )
+
+
+def create_external_app(
+    *,
+    app_id: str,
+    job_url: str,
+    platform: str,
+    company: str,
+    job_title: str,
+    role: str,
+) -> ExternalApplicationRecord:
+    started_at = utc_now_iso()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO external_applications (app_id, job_url, platform, company, job_title, role, status, started_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'running', ?)
+            """,
+            (app_id, job_url, platform, company, job_title, role, started_at),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM external_applications WHERE app_id = ?", (app_id,)).fetchone()
+    return _row_to_external_app(row)
+
+
+def update_external_app(
+    app_id: str,
+    *,
+    status: Optional[str] = None,
+    platform: Optional[str] = None,
+    fields: Optional[list[ExternalFieldAudit]] = None,
+    log_entry: Optional[LogEntry] = None,
+    latest_screenshot_b64: Optional[str] = None,
+    error_message: Optional[str] = None,
+    finished_at: Optional[str] = None,
+) -> None:
+    with _connect() as conn:
+        sets: list[str] = []
+        vals: list[Any] = []
+        for col, val in (
+            ("status", status),
+            ("platform", platform),
+            ("latest_screenshot_b64", latest_screenshot_b64),
+            ("error_message", error_message),
+            ("finished_at", finished_at),
+        ):
+            if val is not None:
+                sets.append(f"{col} = ?")
+                vals.append(val)
+        if fields is not None:
+            sets.append("fields_json = ?")
+            vals.append(json.dumps([f.model_dump() for f in fields], ensure_ascii=False))
+        if log_entry is not None:
+            row = conn.execute("SELECT logs_json FROM external_applications WHERE app_id = ?", (app_id,)).fetchone()
+            logs = _safe_json_list(row["logs_json"]) if row else []
+            logs.append(log_entry.model_dump())
+            if len(logs) > 300:
+                logs = logs[-300:]
+            sets.append("logs_json = ?")
+            vals.append(json.dumps(logs, ensure_ascii=False))
+        if not sets:
+            return
+        vals.append(app_id)
+        conn.execute(f"UPDATE external_applications SET {', '.join(sets)} WHERE app_id = ?", tuple(vals))
+        conn.commit()
+
+
+def list_external_apps(limit: int = 50) -> list[ExternalApplicationRecord]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM external_applications ORDER BY started_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_row_to_external_app(r) for r in rows]
+
+
+def get_external_app(app_id: str) -> Optional[ExternalApplicationRecord]:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM external_applications WHERE app_id = ?", (app_id,)).fetchone()
+    return _row_to_external_app(row) if row else None
+
+
+def delete_external_app(app_id: str) -> bool:
+    with _connect() as conn:
+        cursor = conn.execute("DELETE FROM external_applications WHERE app_id = ?", (app_id,))
         conn.commit()
         return cursor.rowcount > 0
