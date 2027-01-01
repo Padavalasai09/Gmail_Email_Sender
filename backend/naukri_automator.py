@@ -81,7 +81,9 @@ def build_naukri_search_url(req: NaukriSearchRequest, page_num: int = 1) -> str:
     params: list[tuple[str, str]] = [("k", req.role.strip())]
     if not is_pan_india:
         params.append(("l", loc_clean))
-    if req.min_experience >= 0:
+    # Only pass experience= when min_experience >= 1. On Naukri, experience=0
+    # hijacks results with generic fresher roles across unrelated categories.
+    if req.min_experience >= 1:
         params.append(("experience", str(req.min_experience)))
     if req.freshness_days in (1, 3, 7, 15, 30):
         params.append(("jobAge", str(req.freshness_days)))
@@ -96,8 +98,9 @@ def build_naukri_search_url(req: NaukriSearchRequest, page_num: int = 1) -> str:
     else:
         params.append(("jobAge", "30"))
 
-    if req.sort_by == "date":
-        params.append(("sort", "date"))
+    # NOTE: Do NOT send `sort=date` — Naukri's React SRP rejects it and shows
+    # "Oops! Something went wrong". Freshness is enforced by `jobAge` above, and
+    # local results are sorted cleanly by match score & freshness.
 
     wfh_map = {"wfo": "0", "remote": "2", "hybrid": "3"}
     for wp in req.workplace_types:
@@ -105,7 +108,8 @@ def build_naukri_search_url(req: NaukriSearchRequest, page_num: int = 1) -> str:
         if code:
             params.append(("wfhType", code))
 
-    return f"https://www.naukri.com{base_path}?{urllib.parse.urlencode(params)}"
+    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    return f"https://www.naukri.com{base_path}?{query}"
 
 
 def _infer_workplace(text: str) -> str:
@@ -718,14 +722,45 @@ async def run_naukri_scrape_and_apply(
             if stop_event.is_set() or len(collected_raw) >= req.max_jobs_to_scrape:
                 break
             search_url = build_naukri_search_url(req, page_num=page_num)
-            await on_log("info", f"Scanning page {page_num}: {search_url}")
             captured_raw.clear()
-            try:
-                await page.goto(search_url, wait_until="domcontentloaded", timeout=35000)
-            except Exception as exc:
-                await on_log("warn", f"Page {page_num} load warning: {exc}")
-                continue
+            used_next_click = False
+
+            if page_num > 1:
+                try:
+                    next_btn = page.locator('a:has-text("Next"), button:has-text("Next")').last
+                    if await next_btn.is_visible(timeout=2000):
+                        await on_log("info", f"Navigating to page {page_num} via Next button...")
+                        await next_btn.click(timeout=5000)
+                        used_next_click = True
+                except Exception:
+                    used_next_click = False
+
+            if not used_next_click:
+                await on_log("info", f"Scanning page {page_num}: {search_url}")
+                try:
+                    await page.goto(search_url, wait_until="domcontentloaded", timeout=35000)
+                except Exception as exc:
+                    await on_log("warn", f"Page {page_num} load warning: {exc}")
+                    continue
+
             await asyncio.sleep(random.uniform(2.5, 4.0))
+
+            # Auto-recover if Naukri shows "Oops! Something went wrong"
+            try:
+                body_err = (await page.locator("body").inner_text(timeout=3000)).lower()
+            except Exception:
+                body_err = ""
+            if "oops! something went wrong" in body_err or "error loading the page" in body_err:
+                await on_log("warn", f"Naukri showed an error page on page {page_num}; retrying cleanly...")
+                captured_raw.clear()
+                fallback_slug = _slugify(req.role) or "jobs"
+                fallback_url = f"https://www.naukri.com/{fallback_slug}-jobs?k={urllib.parse.quote(req.role.strip())}"
+                with suppress(Exception):
+                    await page.goto(fallback_url, wait_until="domcontentloaded", timeout=35000)
+                await asyncio.sleep(3.0)
+                if page_num > 1:
+                    await on_log("info", "Recovered on page 1; stopping further pagination for this run.")
+                    break
 
             # Pause if CAPTCHA/verification pops up
             gate = await _detect_captcha_or_login(page)
@@ -796,6 +831,9 @@ async def run_naukri_scrape_and_apply(
         exp_info = parse_job_experience(exp_text or full_text)
         min_exp = exp_info.get("min_years")
         max_exp = exp_info.get("max_years")
+        if min_exp is None and re.search(r"^\s*0\s*(?:yrs?|years?)\s*$", exp_text.strip(), re.I):
+            min_exp = 0.0
+            max_exp = 0.0
 
         workplace = raw["workplace_type"]
         if workplace == "Unknown":
@@ -811,7 +849,11 @@ async def run_naukri_scrape_and_apply(
         if req.strict_title_match and not title_matches_query(title, req.role):
             reasons.append("Role title mismatch")
         if exclude_lower:
-            hit_kw = next((k for k in exclude_lower if k in f"{title} {company}".lower()), None)
+            title_co_lower = f"{title} {company}".lower()
+            hit_kw = next(
+                (k for k in exclude_lower if re.search(rf"\b{re.escape(k)}\b", title_co_lower)),
+                None,
+            )
             if hit_kw:
                 reasons.append(f"Excluded keyword: {hit_kw}")
         exp_ok, exp_reason = _evaluate_naukri_exp(

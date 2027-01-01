@@ -137,8 +137,8 @@ export default function NaukriPage() {
   const [candidateRole, setCandidateRole] = useState("data-engineer");
   const [skillsText, setSkillsText] = useState(ROLE_PROFILES[0].skills);
   const [mode, setMode] = useState<NaukriApplyMode>("review");
-  const [maxJobsToScrape, setMaxJobsToScrape] = useState(30);
-  const [maxPages, setMaxPages] = useState(3);
+  const [maxJobsToScrape, setMaxJobsToScrape] = useState(60);
+  const [maxPages, setMaxPages] = useState(4);
   const [maxApply, setMaxApply] = useState(10);
   const [minDelay, setMinDelay] = useState(4);
   const [maxDelay, setMaxDelay] = useState(8);
