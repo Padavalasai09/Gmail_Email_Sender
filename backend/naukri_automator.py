@@ -1296,7 +1296,10 @@ async def refresh_naukri_profile(
             current = (await ta.input_value(timeout=5000)).strip()
             updated = current[:-1].strip() if current.endswith(".") else f"{current}."
             await ta.fill(updated)
-            save_btn = page.locator('form[name="resumeHeadlineForm"] button[type="submit"], button:has-text("Save")').first
+            save_btn = page.locator(
+                'form[name="resumeHeadlineForm"] button[type="submit"]:visible, '
+                'button:text-is("Save"):visible'
+            ).first
             await save_btn.click(timeout=6000)
             await asyncio.sleep(1.5)
             actions.append("Updated Resume Headline timestamp")

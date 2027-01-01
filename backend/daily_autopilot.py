@@ -581,6 +581,10 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                         "url": apply_lnk,
                     })
 
+            async def _li_login_required(msg: str) -> None:
+                warnings.append(f"LinkedIn login needed: {msg}")
+                stop_ev.set()
+
             await run_linkedin_post_scrape(
                 browser_manager=li_mgr,
                 query="Data Engineer hiring",
@@ -596,6 +600,7 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                 on_log=_li_log,
                 on_progress=_li_progress,
                 on_post_result=_li_post,
+                on_login_required=_li_login_required,
             )
         except Exception as exc:
             warnings.append(f"LinkedIn post scan error: {exc}")
