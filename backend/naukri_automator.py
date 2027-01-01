@@ -149,6 +149,62 @@ def _evaluate_naukri_exp(
     return True, ""
 
 
+def parse_naukri_salary_lpa(salary_text: str) -> tuple[Optional[float], Optional[float]]:
+    """Parses Naukri salary strings into (min_lpa, max_lpa) in Indian Lakhs per annum."""
+    raw = (salary_text or "").strip()
+    if not raw:
+        return None, None
+    low = raw.lower().replace(",", "")
+    if any(k in low for k in ("not disclosed", "unpaid", "confidential", "negotiable", "as per industry", "best in industry", "tbd")):
+        return None, None
+    # Ignore foreign-currency or hourly rates rather than mis-scoring them in INR Lakhs.
+    if any(k in low for k in ("usd", "$", "eur", "€", "gbp", "£", "/hr", "per hour", "hourly")):
+        return None, None
+
+    is_monthly = any(k in low for k in ("/month", "/ month", "per month", "monthly", "a month", "p.m.", "pm"))
+    is_crore = any(k in low for k in ("cr", "crore"))
+    is_lakh = any(k in low for k in ("lac", "lakh", "lpa"))
+
+    nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", low)]
+    if not nums:
+        return None, None
+    nums = nums[:2]
+
+    if is_crore:
+        vals = [n * 100.0 for n in nums]
+    elif is_lakh:
+        vals = nums
+    elif is_monthly:
+        vals = [(n * 12.0) / 100_000.0 if n >= 1000 else (n * 12.0) / 100.0 for n in nums]
+    elif max(nums) >= 100_000:
+        # e.g. "1200000 - 1800000 PA"
+        vals = [n / 100_000.0 for n in nums]
+    elif max(nums) <= 200 and any(k in low for k in ("pa", "p.a", "annum", "year")):
+        vals = nums
+    else:
+        return None, None
+
+    return (round(min(vals), 2), round(max(vals), 2))
+
+
+def _evaluate_naukri_salary(
+    salary_text: str,
+    min_salary_lpa: float,
+    include_unspecified: bool,
+) -> tuple[bool, str]:
+    if min_salary_lpa <= 0:
+        return True, ""
+    sal_min, sal_max = parse_naukri_salary_lpa(salary_text)
+    if sal_min is None and sal_max is None:
+        if include_unspecified:
+            return True, ""
+        return False, "Salary not disclosed"
+    upper = sal_max if sal_max is not None else (sal_min or 0.0)
+    if upper < min_salary_lpa:
+        return False, f"Salary {salary_text} (< {min_salary_lpa:g} LPA)"
+    return True, ""
+
+
 def _parse_api_job_item(raw: dict[str, Any]) -> Optional[dict[str, Any]]:
     job_id = str(raw.get("jobId") or raw.get("id") or "").strip()
     title = str(raw.get("title") or "").strip()
@@ -861,6 +917,11 @@ async def run_naukri_scrape_and_apply(
         )
         if not exp_ok:
             reasons.append(exp_reason)
+        sal_ok, sal_reason = _evaluate_naukri_salary(
+            raw["salary_text"], req.min_salary_lpa, req.include_unspecified_salary
+        )
+        if not sal_ok:
+            reasons.append(sal_reason)
         if req.workplace_types:
             wp_low = workplace.lower()
             wanted = set(req.workplace_types)

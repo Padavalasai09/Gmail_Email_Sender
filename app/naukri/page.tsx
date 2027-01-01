@@ -132,11 +132,13 @@ export default function NaukriPage() {
   const [sortBy, setSortBy] = useState<"date" | "relevance">("date");
   const [strictTitleMatch, setStrictTitleMatch] = useState(true);
   const [expFilterMode, setExpFilterMode] = useState<ExpFilterMode>("exclude-over");
+  const [minSalaryLpa, setMinSalaryLpa] = useState(10);
+  const [includeUnspecifiedSalary, setIncludeUnspecifiedSalary] = useState(true);
   const [directApplyOnly, setDirectApplyOnly] = useState(true);
   const [excludeKeywordsText, setExcludeKeywordsText] = useState("walk-in, intern");
   const [candidateRole, setCandidateRole] = useState("data-engineer");
   const [skillsText, setSkillsText] = useState(ROLE_PROFILES[0].skills);
-  const [mode, setMode] = useState<NaukriApplyMode>("review");
+  const [mode, setMode] = useState<NaukriApplyMode>("auto_direct");
   const [maxJobsToScrape, setMaxJobsToScrape] = useState(60);
   const [maxPages, setMaxPages] = useState(4);
   const [maxApply, setMaxApply] = useState(10);
@@ -342,6 +344,8 @@ export default function NaukriPage() {
           sort_by: sortBy,
           strict_title_match: strictTitleMatch,
           exp_filter_mode: expFilterMode,
+          min_salary_lpa: minSalaryLpa,
+          include_unspecified_salary: includeUnspecifiedSalary,
           direct_apply_only: directApplyOnly,
           exclude_keywords: excludeKeywordsText.split(",").map((s) => s.trim()).filter(Boolean),
           candidate_role: candidateRole,
@@ -625,6 +629,31 @@ export default function NaukriPage() {
                   <option value="exclude-over">Skip above max exp</option>
                   <option value="strict">Strict range only</option>
                   <option value="include-unspecified">Include unspecified</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="nk-row-2">
+              <div className="nk-field">
+                <label>Min annual salary (LPA)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={200}
+                  step={1}
+                  value={minSalaryLpa}
+                  onChange={(e) => setMinSalaryLpa(Math.max(0, Number(e.target.value) || 0))}
+                  placeholder="10"
+                />
+              </div>
+              <div className="nk-field">
+                <label>Salary not disclosed</label>
+                <select
+                  value={includeUnspecifiedSalary ? "include" : "skip"}
+                  onChange={(e) => setIncludeUnspecifiedSalary(e.target.value === "include")}
+                >
+                  <option value="include">Include unlisted salary</option>
+                  <option value="skip">Skip unlisted salary</option>
                 </select>
               </div>
             </div>
