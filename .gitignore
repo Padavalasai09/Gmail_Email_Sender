@@ -7,6 +7,8 @@ npm-debug.log*
 backend/.venv/
 backend/linkedin_session/
 backend/workday_session/
+backend/naukri_session/
+backend/external_session/
 backend/data/
 backend/__pycache__/
 backend/*.pyc

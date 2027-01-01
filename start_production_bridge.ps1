@@ -1,4 +1,4 @@
-﻿# Starts your local Python backend (127.0.0.1:8000) and exposes it securely
+# Starts your local Python backend (127.0.0.1:8000) and exposes it securely
 # over HTTPS so your deployed Vercel app can reach LinkedIn Finder and Workday Auto-Fill.
 #
 # Modes:
