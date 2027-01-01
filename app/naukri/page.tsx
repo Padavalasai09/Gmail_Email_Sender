@@ -7,7 +7,25 @@ import WorkspaceNav from "@/app/components/workspace-nav";
 type NaukriApplyMode = "scrape_only" | "review" | "auto_direct";
 type WorkplaceType = "remote" | "hybrid" | "wfo";
 type ExpFilterMode = "exclude-over" | "strict" | "include-unspecified";
-type JobTab = "matched" | "applied" | "review" | "external" | "skipped" | "history";
+type JobTab = "matched" | "applied" | "review" | "external" | "skipped" | "history" | "qa";
+
+type QaEntry = {
+  id: number;
+  question: string;
+  answer: string;
+  field_type: string;
+  role: string;
+  times_used: number;
+  updated_at?: string | null;
+};
+
+type CommonQaQuestion = {
+  category: string;
+  question: string;
+  placeholder: string;
+  saved_id: number | null;
+  answer: string;
+};
 
 type SessionStatus = {
   reachable: boolean;
@@ -149,6 +167,14 @@ export default function NaukriPage() {
   // Run state
   const [runs, setRuns] = useState<NaukriRunSummary[]>([]);
   const [applications, setApplications] = useState<NaukriAppRecord[]>([]);
+  const [qaEntries, setQaEntries] = useState<QaEntry[]>([]);
+  const [commonQuestions, setCommonQuestions] = useState<CommonQaQuestion[]>([]);
+  const [commonDrafts, setCommonDrafts] = useState<Record<string, string>>({});
+  const [editingQaId, setEditingQaId] = useState<number | null>(null);
+  const [editingQaAnswer, setEditingQaAnswer] = useState("");
+  const [newQaQ, setNewQaQ] = useState("");
+  const [newQaA, setNewQaA] = useState("");
+  const [savingQaKey, setSavingQaKey] = useState<string | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<string>("idle");
   const [jobs, setJobs] = useState<NaukriJobItem[]>([]);
@@ -185,6 +211,33 @@ export default function NaukriPage() {
     }
   }, []);
 
+  const fetchQa = useCallback(async (roleId?: string) => {
+    const targetRole = roleId || candidateRole;
+    try {
+      const [qRes, cRes] = await Promise.all([
+        fetch(`/api/workday/qa?role=${encodeURIComponent(targetRole)}`, { cache: "no-store" }),
+        fetch(`/api/naukri/qa/common?role=${encodeURIComponent(targetRole)}`, { cache: "no-store" }),
+      ]);
+      if (qRes.ok) {
+        const list = (await qRes.json()) as QaEntry[];
+        if (Array.isArray(list)) setQaEntries(list);
+      }
+      if (cRes.ok) {
+        const commons = (await cRes.json()) as CommonQaQuestion[];
+        if (Array.isArray(commons)) {
+          setCommonQuestions(commons);
+          setCommonDrafts((prev) => {
+            const next = { ...prev };
+            commons.forEach((c) => {
+              if (next[c.question] === undefined) next[c.question] = c.answer || "";
+            });
+            return next;
+          });
+        }
+      }
+    } catch {}
+  }, [candidateRole]);
+
   const fetchHistory = useCallback(async () => {
     try {
       const [rRes, aRes] = await Promise.all([
@@ -205,6 +258,7 @@ export default function NaukriPage() {
   useEffect(() => {
     void fetchSession();
     void fetchHistory();
+    void fetchQa();
     const timer = window.setInterval(() => {
       void fetchSession();
     }, 15_000);
@@ -212,7 +266,7 @@ export default function NaukriPage() {
       window.clearInterval(timer);
       closeStream();
     };
-  }, [closeStream, fetchHistory, fetchSession]);
+  }, [closeStream, fetchHistory, fetchQa, fetchSession]);
 
   useEffect(() => {
     if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
@@ -263,12 +317,13 @@ export default function NaukriPage() {
           if (d.error_message) setNotice({ type: "error", text: d.error_message });
         } catch {}
         void fetchHistory();
+        void fetchQa();
         void fetchSession();
         es.close();
         if (esRef.current === es) esRef.current = null;
       });
     },
-    [closeStream, fetchHistory, fetchSession],
+    [closeStream, fetchHistory, fetchQa, fetchSession],
   );
 
   async function handleOpenLogin() {
@@ -423,6 +478,46 @@ export default function NaukriPage() {
     const res = await fetch(`/api/naukri/applications/${encodeURIComponent(jobId)}`, { method: "DELETE" });
     if (res.ok) {
       setApplications((prev) => prev.filter((a) => a.naukri_job_id !== jobId));
+    }
+  }
+
+  async function saveQaAnswer(question: string, answer: string, id?: number | null) {
+    const cleanQ = question.trim();
+    const cleanA = answer.trim();
+    if (!cleanQ || !cleanA) return;
+    setSavingQaKey(id ? `id:${id}` : cleanQ);
+    try {
+      const payload: Record<string, unknown> = {
+        question: cleanQ,
+        answer: cleanA,
+        field_type: "text",
+        role: "*",
+      };
+      if (id) payload.id = id;
+      const res = await fetch("/api/workday/qa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error("Failed to save Q&A answer.");
+      setEditingQaId(null);
+      setEditingQaAnswer("");
+      setNewQaQ("");
+      setNewQaA("");
+      setNotice({ type: "success", text: `Saved Q&A answer for "${cleanQ.slice(0, 60)}" (shared with Naukri & Workday).` });
+      await fetchQa();
+    } catch (err) {
+      setNotice({ type: "error", text: err instanceof Error ? err.message : "Could not save Q&A." });
+    } finally {
+      setSavingQaKey(null);
+    }
+  }
+
+  async function handleDeleteQa(entryId: number) {
+    const res = await fetch(`/api/workday/qa/${entryId}`, { method: "DELETE" });
+    if (res.ok) {
+      setQaEntries((prev) => prev.filter((x) => x.id !== entryId));
+      await fetchQa();
     }
   }
 
@@ -690,7 +785,7 @@ export default function NaukriPage() {
             <div className="nk-checks">
               <label><input type="checkbox" checked={strictTitleMatch} onChange={(e) => setStrictTitleMatch(e.target.checked)} /> Strict role title match</label>
               <label><input type="checkbox" checked={directApplyOnly} onChange={(e) => setDirectApplyOnly(e.target.checked)} /> Direct Naukri Apply only</label>
-              <label><input type="checkbox" checked={useAiForUnknown} onChange={(e) => setUseAiForUnknown(e.target.checked)} /> Gemini AI drafts (always Needs Review)</label>
+              <label><input type="checkbox" checked={useAiForUnknown} onChange={(e) => setUseAiForUnknown(e.target.checked)} /> Gemini AI drafts (auto-save to Q&amp;A &amp; apply)</label>
             </div>
 
             <div className="nk-actions">
@@ -784,9 +879,160 @@ export default function NaukriPage() {
             <button type="button" className={activeTab === "history" ? "is-active" : ""} onClick={() => setActiveTab("history")}>
               Applied Ledger ({applications.length})
             </button>
+            <button type="button" className={activeTab === "qa" ? "is-active" : ""} onClick={() => { setActiveTab("qa"); void fetchQa(); }}>
+              Q&amp;A Memory ({qaEntries.length})
+            </button>
           </div>
 
-          {activeTab === "history" ? (
+          {activeTab === "qa" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+              <div>
+                <h4 style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 800, color: "#0f172a" }}>
+                  Saved &amp; Gemini-Auto-Saved Q&amp;A ({qaEntries.length})
+                </h4>
+                <p className="nk-sub" style={{ marginBottom: 10 }}>
+                  Whenever Gemini answers a new Naukri question, it auto-saves here and applies. Review or edit any answer below — future Naukri &amp; Workday runs reuse your updated answer automatically.
+                </p>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+                  <input
+                    className="nk-qa-input"
+                    style={{ flex: "1 1 260px", height: 36, padding: "0 11px", borderRadius: 9, border: "1px solid #cbd5e1" }}
+                    placeholder="Add custom question..."
+                    value={newQaQ}
+                    onChange={(e) => setNewQaQ(e.target.value)}
+                  />
+                  <input
+                    className="nk-qa-input"
+                    style={{ flex: "1 1 200px", height: 36, padding: "0 11px", borderRadius: 9, border: "1px solid #cbd5e1" }}
+                    placeholder="Answer"
+                    value={newQaA}
+                    onChange={(e) => setNewQaA(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="nk-btn-primary"
+                    style={{ height: 36 }}
+                    disabled={!newQaQ.trim() || !newQaA.trim() || savingQaKey === newQaQ.trim()}
+                    onClick={() => void saveQaAnswer(newQaQ, newQaA)}
+                  >
+                    Add Q&amp;A
+                  </button>
+                </div>
+                <div className="nk-table-wrap">
+                  <table className="nk-table">
+                    <thead>
+                      <tr>
+                        <th>Question</th>
+                        <th>Saved Answer</th>
+                        <th>Used</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {qaEntries.length === 0 ? (
+                        <tr><td colSpan={4} className="nk-empty-cell">No saved Q&amp;A entries yet. Answer the common questions below or let Gemini auto-populate them during runs.</td></tr>
+                      ) : (
+                        qaEntries.map((item) => (
+                          <tr key={item.id}>
+                            <td><strong>{item.question}</strong></td>
+                            <td>
+                              {editingQaId === item.id ? (
+                                <input
+                                  style={{ width: "100%", height: 32, padding: "0 8px", borderRadius: 7, border: "1px solid #6366f1" }}
+                                  value={editingQaAnswer}
+                                  onChange={(e) => setEditingQaAnswer(e.target.value)}
+                                />
+                              ) : (
+                                item.answer
+                              )}
+                            </td>
+                            <td>{item.times_used}×</td>
+                            <td className="nk-cell-actions">
+                              {editingQaId === item.id ? (
+                                <button
+                                  type="button"
+                                  className="nk-link-accent"
+                                  style={{ background: "none", border: 0, padding: 0, cursor: "pointer" }}
+                                  onClick={() => void saveQaAnswer(item.question, editingQaAnswer, item.id)}
+                                >
+                                  Save
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="nk-link"
+                                  style={{ background: "none", border: 0, padding: 0, cursor: "pointer" }}
+                                  onClick={() => { setEditingQaId(item.id); setEditingQaAnswer(item.answer); }}
+                                >
+                                  Edit
+                                </button>
+                              )}
+                              <button type="button" className="nk-del" onClick={() => void handleDeleteQa(item.id)}>Delete</button>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div>
+                <h4 style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 800, color: "#0f172a" }}>
+                  Mostly Asked Screening Questions ({commonQuestions.filter((c) => c.saved_id).length}/{commonQuestions.length} answered)
+                </h4>
+                <p className="nk-sub" style={{ marginBottom: 10 }}>
+                  Pre-fill these once so Naukri Auto-Apply answers accurately without needing Gemini.
+                </p>
+                <div className="nk-table-wrap">
+                  <table className="nk-table">
+                    <thead>
+                      <tr>
+                        <th>Category</th>
+                        <th>Question</th>
+                        <th>Your Answer</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {commonQuestions.map((c) => {
+                        const draft = commonDrafts[c.question] ?? c.answer ?? "";
+                        const isSaved = Boolean(c.saved_id);
+                        return (
+                          <tr key={c.question}>
+                            <td><span className="nk-skill">{c.category}</span></td>
+                            <td>
+                              <strong>{c.question}</strong>
+                              {isSaved && <div className="nk-sub" style={{ color: "#059669", fontWeight: 700 }}>Saved in Q&amp;A Memory</div>}
+                            </td>
+                            <td>
+                              <input
+                                style={{ width: "100%", minWidth: 180, height: 32, padding: "0 9px", borderRadius: 7, border: "1px solid #cbd5e1" }}
+                                placeholder={c.placeholder}
+                                value={draft}
+                                onChange={(e) => setCommonDrafts((prev) => ({ ...prev, [c.question]: e.target.value }))}
+                              />
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="nk-btn-primary"
+                                style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                                disabled={!draft.trim() || savingQaKey === c.question}
+                                onClick={() => void saveQaAnswer(c.question, draft, c.saved_id)}
+                              >
+                                {savingQaKey === c.question ? "Saving..." : isSaved ? "Update" : "Save"}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          ) : activeTab === "history" ? (
             <div className="nk-table-wrap">
               <table className="nk-table">
                 <thead>

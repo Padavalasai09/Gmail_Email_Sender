@@ -23,8 +23,9 @@ from models import (
     NaukriJobItem,
     NaukriSearchRequest,
     NaukriSessionStatus,
+    QAEntry,
 )
-from storage import find_best_qa_answer, get_candidate_profile, utc_now_iso
+from storage import find_best_qa_answer, get_candidate_profile, upsert_qa_entry, utc_now_iso
 from workday_automator import is_workday_url
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -259,11 +260,60 @@ def _parse_api_job_item(raw: dict[str, Any]) -> Optional[dict[str, Any]]:
     }
 
 
+COMMON_NAUKRI_QUESTIONS: list[dict[str, str]] = [
+    {"category": "General", "question": "What is your total years of experience?", "placeholder": "e.g., 1.5"},
+    {"category": "Compensation", "question": "What is your current CTC (in LPA)?", "placeholder": "e.g., 6"},
+    {"category": "Compensation", "question": "What is your expected CTC (in LPA)?", "placeholder": "e.g., 12"},
+    {"category": "Availability", "question": "What is your notice period?", "placeholder": "e.g., 30 days / Immediate"},
+    {"category": "Availability", "question": "Are you currently serving notice period?", "placeholder": "Yes / No"},
+    {"category": "Availability", "question": "Are you an immediate joiner?", "placeholder": "Yes / No"},
+    {"category": "Availability", "question": "Do you have any active job offers in hand?", "placeholder": "Yes / No"},
+    {"category": "Location", "question": "What is your current location / city?", "placeholder": "e.g., Bengaluru"},
+    {"category": "Location", "question": "Are you willing to relocate?", "placeholder": "Yes / No"},
+    {"category": "Location", "question": "Are you comfortable working from office / hybrid?", "placeholder": "Yes / No"},
+    {"category": "Location", "question": "What are your preferred job locations?", "placeholder": "e.g., Bengaluru, Hyderabad, Remote"},
+    {"category": "Education", "question": "What is your highest qualification and graduation year?", "placeholder": "e.g., B.Tech CSE, 2024"},
+    {"category": "Skills", "question": "How many years of experience do you have in Python?", "placeholder": "e.g., 1.5"},
+    {"category": "Skills", "question": "How many years of experience do you have in SQL?", "placeholder": "e.g., 1.5"},
+    {"category": "Skills", "question": "How many years of experience do you have in PySpark / Apache Spark?", "placeholder": "e.g., 1.5"},
+    {"category": "Skills", "question": "How many years of experience do you have in Databricks?", "placeholder": "e.g., 1"},
+    {"category": "Skills", "question": "How many years of experience do you have in ETL / Data Pipelines?", "placeholder": "e.g., 1.5"},
+    {"category": "Skills", "question": "How many years of experience do you have in AWS / Azure / GCP?", "placeholder": "e.g., 1"},
+    {"category": "Skills", "question": "How many years of experience do you have in Airflow / dbt / Snowflake?", "placeholder": "e.g., 0.5"},
+    {"category": "Skills", "question": "How many years of experience do you have in Kafka / Streaming?", "placeholder": "e.g., 0"},
+    {"category": "Work Auth", "question": "Are you legally authorized to work in India?", "placeholder": "Yes"},
+]
+
+_GENERIC_EXP_TERMS = (
+    "total experience",
+    "overall experience",
+    "total years",
+    "total relevant experience",
+    "overall years",
+)
+
+
+def _is_skill_specific_exp_question(ql: str) -> bool:
+    if any(g in ql for g in _GENERIC_EXP_TERMS):
+        return False
+    return bool(
+        re.search(
+            r"(?:years?|exp(?:erience)?)\s+(?:of|in|with|on|using)\s+[a-z0-9+#./-]+",
+            ql,
+        )
+        or re.search(
+            r"\b(?:python|sql|pyspark|spark|databricks|azure|aws|gcp|kafka|airflow|snowflake|dbt|java|react|node|docker|kubernetes|etl|tableau|power\s*bi|pytorch|tensorflow|llm|genai|scala|hadoop|hive|redshift|bigquery|postgres|mysql|mongodb|git|ci/cd)\b",
+            ql,
+        )
+    )
+
+
 def _draft_answer_with_gemini(
     question: str,
     profile: Optional[CandidateProfile],
     job_title: str,
     company: str,
+    options: Optional[list[str]] = None,
 ) -> Optional[str]:
     api_key = _read_env_value("GEMINI_API_KEY")
     if not api_key:
@@ -277,14 +327,15 @@ def _draft_answer_with_gemini(
             f"City: {profile.city}, Notice period: {profile.notice_period}, "
             f"Current CTC: {profile.current_ctc}, Expected CTC: {profile.expected_ctc}, "
             f"Willing to relocate: {profile.willing_to_relocate}, "
-            f"Skills: {', '.join(profile.skills[:20])}, Summary: {profile.summary[:350]}"
+            f"Skills: {', '.join(profile.skills[:25])}, Summary: {profile.summary[:350]}"
         )
+    opt_line = f"Available choices (return EXACTLY one choice if applicable): {', '.join(options[:8])}\n" if options else ""
     prompt = (
         f"You are answering a short Naukri job application screening question for {job_title} at {company}.\n"
         f"{profile_summary}\n"
+        f"{opt_line}"
         f"Question: {question}\n"
-        "Return ONLY a concise, honest, direct answer (under 25 words; if numeric, give just the number/value). "
-        "Do not invent facts not implied above; if unknown, reply UNKNOWN."
+        "Return ONLY a concise, honest, direct answer (under 20 words; if asking years of experience for a skill listed above, give a realistic numeric value <= total exp; if numeric not listed in skills, reply 0; if clearly unknown, reply UNKNOWN)."
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
     payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
@@ -318,16 +369,19 @@ def _resolve_screening_answer(
     job_title: str,
     company: str,
     use_ai: bool,
+    options: Optional[list[str]] = None,
+    auto_save_ai: bool = True,
 ) -> tuple[Optional[str], str, bool]:
     """Returns (answer, source, needs_review)."""
     ql = question.lower().strip()
 
-    # 1. Saved Q&A memory first (user-approved answers!)
+    # 1. Saved Q&A memory first (user-approved or previously Gemini-saved answers)
     qa = find_best_qa_answer(question, role)
     if qa and qa.answer.strip():
         return qa.answer.strip(), "qa_memory", False
 
     # 2. High-confidence deterministic profile mappings
+    is_skill_exp = _is_skill_specific_exp_question(ql)
     if profile:
         if any(k in ql for k in ("current ctc", "present ctc", "current salary", "present salary", "current compensation")):
             if profile.current_ctc.strip():
@@ -338,7 +392,7 @@ def _resolve_screening_answer(
         if "notice period" in ql or "how soon can you join" in ql or "joining time" in ql or "serving notice" in ql:
             if profile.notice_period.strip():
                 return profile.notice_period.strip(), "profile", False
-        if any(k in ql for k in ("total experience", "overall experience", "years of experience", "how many years")):
+        if (not is_skill_exp) and any(k in ql for k in ("total experience", "overall experience", "years of experience", "how many years")):
             if profile.total_years_experience > 0:
                 yrs = int(profile.total_years_experience) if float(profile.total_years_experience).is_integer() else profile.total_years_experience
                 return str(yrs), "profile", False
@@ -356,11 +410,22 @@ def _resolve_screening_answer(
         if ("phone" in ql or "mobile" in ql or "contact number" in ql) and profile.phone.strip():
             return profile.phone.strip(), "profile", False
 
-    # 3. Optional Gemini draft (ALWAYS marked needs_review=True)
+    # 3. Optional Gemini draft — auto-saved to Q&A memory & applied immediately
+    #    so the user can review/edit it anytime in Q&A Memory for future runs.
     if use_ai:
-        draft = _draft_answer_with_gemini(question, profile, job_title, company)
+        draft = _draft_answer_with_gemini(question, profile, job_title, company, options=options)
         if draft:
-            return draft, "ai_draft", True
+            if auto_save_ai:
+                with suppress(Exception):
+                    upsert_qa_entry(
+                        QAEntry(
+                            question=question.strip()[:900],
+                            answer=draft[:3900],
+                            field_type="radio" if options else "text",
+                            role=role or "*",
+                        )
+                    )
+            return draft, "ai_draft", False
 
     return None, "manual", True
 
@@ -643,8 +708,16 @@ async def _handle_chatbot_drawer(
         if any(a.question == question for a in answers):
             break
 
+        chips = state.get("chips") or []
         ans, src, q_needs_review = _resolve_screening_answer(
-            question, profile, role, job_title, company, use_ai
+            question,
+            profile,
+            role,
+            job_title,
+            company,
+            use_ai,
+            options=chips if chips else None,
+            auto_save_ai=True,
         )
         if q_needs_review:
             needs_review = True
@@ -654,17 +727,16 @@ async def _handle_chatbot_drawer(
             await on_log("warn", f"Unknown screening question (paused for review): \"{question[:90]}\"")
             break
 
-        answers.append(NaukriAnswerAudit(question=question, answer=ans, source=src, needs_review=q_needs_review))
-        await on_log("info", f"Screening Q ({src}): \"{question[:65]}\" → \"{ans[:45]}\"")
+        flag_review = src == "ai_draft" or q_needs_review
+        answers.append(NaukriAnswerAudit(question=question, answer=ans, source=src, needs_review=flag_review))
+        if src == "ai_draft":
+            await on_log("info", f"Gemini saved to Q&A & applying: \"{question[:60]}\" → \"{ans[:45]}\" (review/edit in Q&A tab later)")
+        else:
+            await on_log("info", f"Screening Q ({src}): \"{question[:65]}\" → \"{ans[:45]}\"")
 
-        # Stop before submitting AI-drafted or review-flagged answer in auto mode
-        if q_needs_review and not auto_submit:
+        # Only pause when manual answer needed (Gemini drafts auto-save & apply in auto_direct mode).
+        if q_needs_review:
             break
-        if q_needs_review and auto_submit:
-            await on_log("warn", "Drafted answer needs manual confirmation before submit.")
-            break
-
-        chips = state.get("chips") or []
         if chips:
             ans_low = ans.lower()
             matched_chip = next((c for c in chips if ans_low in c.lower() or c.lower() in ans_low), None)

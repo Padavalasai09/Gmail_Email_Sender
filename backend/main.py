@@ -57,7 +57,12 @@ from models import (
 )
 from scraper import BrowserManager, run_linkedin_job_scrape, run_linkedin_post_scrape, run_linkedin_scrape
 from workday_automator import WorkdayBrowserManager, is_workday_url, run_workday_autofill
-from naukri_automator import NaukriBrowserManager, refresh_naukri_profile, run_naukri_scrape_and_apply
+from naukri_automator import (
+    COMMON_NAUKRI_QUESTIONS,
+    NaukriBrowserManager,
+    refresh_naukri_profile,
+    run_naukri_scrape_and_apply,
+)
 from fresh_jobs_scraper import list_fresh_job_sources, run_fresh_jobs_scan
 from storage import (
     append_log,
@@ -1904,6 +1909,29 @@ async def remove_naukri_application(naukri_job_id: str) -> dict[str, Any]:
     if not deleted:
         raise HTTPException(status_code=404, detail="Naukri application not found.")
     return {"deleted": True, "naukri_job_id": naukri_job_id}
+
+
+@app.get("/api/naukri/qa/common")
+async def get_common_naukri_qa(role: str = Query(default="data-engineer")) -> list[dict[str, Any]]:
+    saved = list_qa_memory(role=role)
+    saved_map: dict[str, Any] = {}
+    for entry in saved:
+        key = " ".join(entry.question.lower().split())
+        if key not in saved_map:
+            saved_map[key] = entry
+    out: list[dict[str, Any]] = []
+    for item in COMMON_NAUKRI_QUESTIONS:
+        q = item["question"]
+        key = " ".join(q.lower().split())
+        match = saved_map.get(key)
+        out.append({
+            "category": item["category"],
+            "question": q,
+            "placeholder": item["placeholder"],
+            "saved_id": match.id if match else None,
+            "answer": match.answer if match else "",
+        })
+    return out
 
 
 if __name__ == "__main__":
