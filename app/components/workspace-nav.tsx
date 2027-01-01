@@ -48,6 +48,15 @@ const NAV_ITEMS: NavItem[] = [
     ),
   },
   {
+    href: "/naukri",
+    label: "Naukri Auto-Apply",
+    icon: (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M9 4V3a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v1h4a2 2 0 0 1 2 2v4H3V6a2 2 0 0 1 2-2h4Zm2 0h2V3h-2v1Zm10 8v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7h7v2h4v-2h7Z" />
+      </svg>
+    ),
+  },
+  {
     href: "/resumes",
     label: "Resumes",
     icon: (

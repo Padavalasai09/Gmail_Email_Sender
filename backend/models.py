@@ -524,3 +524,151 @@ class FreshJobRunDetail(FreshJobRunSummary):
     source_stats: list[FreshJobSourceStat] = Field(default_factory=list)
     results: list[FreshJobResult] = Field(default_factory=list)
     logs: list[LogEntry] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Naukri Scraper & Safe Auto-Apply Models
+# ---------------------------------------------------------------------------
+
+NaukriApplyMode = Literal["scrape_only", "review", "auto_direct"]
+NaukriWorkplaceFilter = Literal["remote", "hybrid", "wfo"]
+NaukriApplyType = Literal["direct", "external", "workday", "unknown"]
+NaukriExpFilterMode = Literal["exclude-over", "strict", "include-unspecified"]
+NaukriJobStatus = Literal[
+    "discovered",
+    "matched",
+    "skipped",
+    "applied",
+    "ready_review",
+    "external_saved",
+    "failed",
+]
+NaukriRunStatus = Literal["running", "paused_login", "paused_review", "completed", "stopped", "error"]
+
+
+class NaukriSessionStatus(BaseModel):
+    session_exists: bool
+    logged_in: bool
+    status: Literal["connected", "not_logged_in", "browser_open"]
+    session_dir: str
+    browser_open: bool
+    last_checked: Optional[str] = None
+    message: str
+
+
+class NaukriSearchRequest(BaseModel):
+    role: str = Field(..., min_length=1, max_length=150, description="Target job title")
+    location: str = Field(default="India", max_length=150)
+    min_experience: int = Field(default=0, ge=0, le=30)
+    max_experience: int = Field(default=3, ge=0, le=30)
+    freshness_days: int = Field(default=7, ge=1, le=30)
+    workplace_types: list[NaukriWorkplaceFilter] = Field(default_factory=list)
+    sort_by: Literal["date", "relevance"] = Field(default="date")
+    strict_title_match: bool = Field(default=True)
+    exp_filter_mode: NaukriExpFilterMode = Field(default="exclude-over")
+    direct_apply_only: bool = Field(default=True)
+    exclude_keywords: list[str] = Field(default_factory=list)
+    candidate_role: str = Field(default="data-engineer", max_length=40)
+    candidate_skills: list[str] = Field(default_factory=list)
+    mode: NaukriApplyMode = Field(default="review")
+    max_jobs_to_scrape: int = Field(default=30, ge=5, le=100)
+    max_pages: int = Field(default=4, ge=1, le=10)
+    max_apply: int = Field(default=10, ge=1, le=25)
+    min_delay: float = Field(default=4.0, ge=2.0, le=30.0)
+    max_delay: float = Field(default=8.0, ge=2.0, le=45.0)
+    use_ai_for_unknown: bool = Field(default=True)
+
+    @field_validator("role")
+    @classmethod
+    def strip_naukri_role(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Role is required.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_naukri_ranges(self) -> "NaukriSearchRequest":
+        if self.max_experience < self.min_experience:
+            raise ValueError("max_experience must be >= min_experience.")
+        if self.max_delay < self.min_delay:
+            raise ValueError("max_delay must be >= min_delay.")
+        return self
+
+
+class NaukriAnswerAudit(BaseModel):
+    question: str
+    answer: str
+    source: str = "profile"  # profile | qa_memory | ai_draft | manual
+    needs_review: bool = False
+
+
+class NaukriJobItem(BaseModel):
+    naukri_job_id: str
+    title: str
+    company: str = "Unknown"
+    location: str = ""
+    workplace_type: str = "Unknown"
+    experience_text: str = ""
+    experience_min: Optional[float] = None
+    experience_max: Optional[float] = None
+    salary_text: str = ""
+    posted_text: str = ""
+    skills: list[str] = Field(default_factory=list)
+    matching_skills: list[str] = Field(default_factory=list)
+    match_score: int = 0
+    jd_url: str
+    external_url: Optional[str] = None
+    apply_type: NaukriApplyType = "unknown"
+    status: NaukriJobStatus = "discovered"
+    skip_reason: str = ""
+    answers: list[NaukriAnswerAudit] = Field(default_factory=list)
+    error_message: Optional[str] = None
+    checked_at: str
+
+
+class NaukriRunSummary(BaseModel):
+    run_id: str
+    role: str
+    location: str = ""
+    min_experience: int = 0
+    max_experience: int = 3
+    freshness_days: int = 7
+    mode: NaukriApplyMode = "review"
+    status: NaukriRunStatus = "running"
+    scraped_count: int = 0
+    matched_count: int = 0
+    applied_count: int = 0
+    review_count: int = 0
+    external_count: int = 0
+    skipped_count: int = 0
+    failed_count: int = 0
+    error_message: Optional[str] = None
+    latest_screenshot_b64: Optional[str] = None
+    started_at: str
+    finished_at: Optional[str] = None
+
+
+class NaukriRunDetail(NaukriRunSummary):
+    filters: dict[str, Any] = Field(default_factory=dict)
+    jobs: list[NaukriJobItem] = Field(default_factory=list)
+    logs: list[LogEntry] = Field(default_factory=list)
+
+
+class NaukriApplicationRecord(BaseModel):
+    naukri_job_id: str
+    title: str
+    company: str = ""
+    location: str = ""
+    jd_url: str
+    external_url: Optional[str] = None
+    apply_type: NaukriApplyType = "direct"
+    status: NaukriJobStatus = "applied"
+    answers: list[NaukriAnswerAudit] = Field(default_factory=list)
+    notes: str = ""
+    error_message: Optional[str] = None
+    updated_at: str
+
+
+class NaukriProfileRefreshRequest(BaseModel):
+    resume_path: Optional[str] = None
+    toggle_headline_period: bool = True

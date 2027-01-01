@@ -33,6 +33,13 @@ from models import (
     LogEntry,
     LoginActionResponse,
     MatchedJobResult,
+    NaukriApplicationRecord,
+    NaukriJobItem,
+    NaukriProfileRefreshRequest,
+    NaukriRunDetail,
+    NaukriRunSummary,
+    NaukriSearchRequest,
+    NaukriSessionStatus,
     PostScrapeRequest,
     QAEntry,
     RunDetail,
@@ -50,13 +57,17 @@ from models import (
 )
 from scraper import BrowserManager, run_linkedin_job_scrape, run_linkedin_post_scrape, run_linkedin_scrape
 from workday_automator import WorkdayBrowserManager, is_workday_url, run_workday_autofill
+from naukri_automator import NaukriBrowserManager, refresh_naukri_profile, run_naukri_scrape_and_apply
 from fresh_jobs_scraper import list_fresh_job_sources, run_fresh_jobs_scan
 from storage import (
     append_log,
     create_fresh_job_run,
+    create_naukri_run,
     create_run,
     create_workday_app,
     delete_fresh_job_run,
+    delete_naukri_application,
+    delete_naukri_run,
     delete_qa_entry,
     delete_run,
     delete_saved_job,
@@ -73,11 +84,15 @@ from storage import (
     find_existing_workday_app,
     get_candidate_profile,
     get_fresh_job_run,
+    get_naukri_run,
     get_run,
     get_workday_app,
     init_db,
+    list_applied_naukri_job_ids,
     list_candidate_profiles,
     list_fresh_job_runs,
+    list_naukri_applications,
+    list_naukri_runs,
     list_qa_memory,
     list_runs,
     list_saved_jobs,
@@ -86,12 +101,15 @@ from storage import (
     list_workday_apps,
     mark_link_visited,
     update_fresh_job_run,
+    update_naukri_run,
     update_run,
     update_workday_app,
     upsert_candidate_profile,
     upsert_contact,
     upsert_fresh_job_result,
     upsert_job_result,
+    upsert_naukri_application,
+    upsert_naukri_job,
     upsert_post_result,
     upsert_qa_entry,
     utc_now_iso,
@@ -131,9 +149,11 @@ class ActiveJob:
 
 browser_manager = BrowserManager()
 workday_browser_manager = WorkdayBrowserManager()
+naukri_browser_manager = NaukriBrowserManager()
 active_jobs: dict[str, ActiveJob] = {}
 current_job_id: Optional[str] = None
 active_workday_jobs: dict[str, "ActiveWorkdayJob"] = {}
+active_naukri_runs: dict[str, "ActiveNaukriRun"] = {}
 
 
 @dataclass
@@ -195,6 +215,7 @@ async def lifespan(_app: FastAPI):
                 running.task.cancel()
         await browser_manager.shutdown()
         await workday_browser_manager.shutdown()
+        await naukri_browser_manager.shutdown()
 
 
 app = FastAPI(
@@ -1598,6 +1619,291 @@ async def export_fresh_job_run(
         media_type="application/json; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# Naukri Scraper & Safe Auto-Apply Endpoints
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ActiveNaukriRun:
+    run_id: str
+    request: NaukriSearchRequest
+    status: str = "running"
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    resume_event: asyncio.Event = field(default_factory=asyncio.Event)
+    subscribers: list[asyncio.Queue[Optional[dict[str, Any]]]] = field(default_factory=list)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    task: Optional[asyncio.Task[None]] = None
+    finished: bool = False
+
+    def publish(self, event_name: str, data: dict[str, Any]) -> None:
+        envelope = {"event": event_name, "data": data}
+        self.history.append(envelope)
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(envelope)
+            except asyncio.QueueFull:
+                pass
+
+    def close_streams(self) -> None:
+        self.finished = True
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+
+async def _execute_naukri_task(run: ActiveNaukriRun) -> None:
+    run_id = run.run_id
+    req = run.request
+
+    async def on_log(level: str, message: str) -> None:
+        entry = LogEntry(level=level, message=message, timestamp=utc_now_iso())
+        update_naukri_run(run_id, log_entry=entry)
+        run.publish("log", entry.model_dump())
+
+    async def on_job(item: NaukriJobItem) -> None:
+        upsert_naukri_job(run_id, item)
+        if item.status in ("applied", "ready_review", "external_saved", "failed"):
+            upsert_naukri_application(item)
+        run.publish("job", item.model_dump())
+
+    async def on_screenshot(b64: str) -> None:
+        update_naukri_run(run_id, latest_screenshot_b64=b64)
+        run.publish("screenshot", {"image_b64": b64})
+
+    async def on_status(new_status: str) -> None:
+        run.status = new_status
+        update_naukri_run(run_id, status=new_status)
+        run.publish("status", {"run_id": run_id, "status": new_status})
+
+    try:
+        already_applied = list_applied_naukri_job_ids()
+        counts = await run_naukri_scrape_and_apply(
+            manager=naukri_browser_manager,
+            req=req,
+            already_applied_ids=already_applied,
+            stop_event=run.stop_event,
+            resume_event=run.resume_event,
+            on_log=on_log,
+            on_job=on_job,
+            on_screenshot=on_screenshot,
+            on_status=on_status,
+        )
+        final_status = "stopped" if run.stop_event.is_set() else "completed"
+        finished_at = utc_now_iso()
+        run.status = final_status
+        update_naukri_run(
+            run_id,
+            status=final_status,
+            scraped_count=counts["scraped"],
+            matched_count=counts["matched"],
+            applied_count=counts["applied"],
+            review_count=counts["review"],
+            external_count=counts["external"],
+            skipped_count=counts["skipped"],
+            failed_count=counts["failed"],
+            finished_at=finished_at,
+        )
+        run.publish(
+            "done",
+            {
+                "run_id": run_id,
+                "status": final_status,
+                "scraped_count": counts["scraped"],
+                "matched_count": counts["matched"],
+                "applied_count": counts["applied"],
+                "review_count": counts["review"],
+                "external_count": counts["external"],
+                "skipped_count": counts["skipped"],
+                "failed_count": counts["failed"],
+                "finished_at": finished_at,
+            },
+        )
+    except Exception as exc:
+        finished_at = utc_now_iso()
+        run.status = "error"
+        update_naukri_run(run_id, status="error", error_message=str(exc), finished_at=finished_at)
+        await on_log("error", f"Naukri run failed: {exc}")
+        run.publish("done", {"run_id": run_id, "status": "error", "error_message": str(exc), "finished_at": finished_at})
+    finally:
+        run.close_streams()
+
+
+@app.get("/api/naukri/session", response_model=NaukriSessionStatus)
+async def get_naukri_session() -> NaukriSessionStatus:
+    return naukri_browser_manager.get_status()
+
+
+@app.post("/api/naukri/login", response_model=NaukriSessionStatus)
+async def open_naukri_login() -> NaukriSessionStatus:
+    return await naukri_browser_manager.open_login()
+
+
+@app.post("/api/naukri/profile/refresh")
+async def trigger_naukri_profile_refresh(payload: NaukriProfileRefreshRequest) -> dict[str, Any]:
+    return await refresh_naukri_profile(
+        manager=naukri_browser_manager,
+        resume_path=payload.resume_path,
+        toggle_headline_period=payload.toggle_headline_period,
+    )
+
+
+@app.post("/api/naukri/start", response_model=NaukriRunSummary)
+async def start_naukri_run(payload: NaukriSearchRequest) -> NaukriRunSummary:
+    for active in active_naukri_runs.values():
+        if not active.finished and active.status in ("running", "paused_login", "paused_review"):
+            raise HTTPException(
+                status_code=409,
+                detail="A Naukri run is already active. Stop it before starting a new one.",
+            )
+    run_id = uuid.uuid4().hex
+    summary = create_naukri_run(
+        run_id=run_id,
+        role=payload.role,
+        location=payload.location,
+        min_experience=payload.min_experience,
+        max_experience=payload.max_experience,
+        freshness_days=payload.freshness_days,
+        mode=payload.mode,
+        filters=payload.model_dump(),
+    )
+    active = ActiveNaukriRun(run_id=run_id, request=payload)
+    active_naukri_runs[run_id] = active
+    active.task = asyncio.create_task(_execute_naukri_task(active))
+    return summary
+
+
+@app.post("/api/naukri/stop/{run_id}")
+async def stop_naukri_run(run_id: str) -> dict[str, str]:
+    run = active_naukri_runs.get(run_id)
+    if not run or run.finished:
+        existing = get_naukri_run(run_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Naukri run not found.")
+        return {"run_id": run_id, "status": existing.status}
+    run.stop_event.set()
+    run.resume_event.set()
+    return {"run_id": run_id, "status": "stopping"}
+
+
+@app.post("/api/naukri/resume/{run_id}")
+async def resume_naukri_run(run_id: str) -> dict[str, str]:
+    run = active_naukri_runs.get(run_id)
+    if not run or run.finished:
+        raise HTTPException(status_code=404, detail="Active Naukri run not found.")
+    run.resume_event.set()
+    return {"run_id": run_id, "status": "resuming"}
+
+
+@app.get("/api/naukri/stream/{run_id}")
+async def stream_naukri_run(run_id: str):
+    run = active_naukri_runs.get(run_id)
+    if not run:
+        detail = get_naukri_run(run_id)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Naukri run not found.")
+
+        async def replay():
+            for log in detail.logs:
+                yield _format_sse("log", log.model_dump())
+            for job in detail.jobs:
+                yield _format_sse("job", job.model_dump())
+            if detail.latest_screenshot_b64:
+                yield _format_sse("screenshot", {"image_b64": detail.latest_screenshot_b64})
+            yield _format_sse(
+                "done",
+                {
+                    "run_id": detail.run_id,
+                    "status": detail.status,
+                    "scraped_count": detail.scraped_count,
+                    "matched_count": detail.matched_count,
+                    "applied_count": detail.applied_count,
+                    "review_count": detail.review_count,
+                    "external_count": detail.external_count,
+                    "skipped_count": detail.skipped_count,
+                    "failed_count": detail.failed_count,
+                    "finished_at": detail.finished_at,
+                },
+            )
+
+        return StreamingResponse(
+            replay(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=500)
+    history_snapshot = list(run.history)
+    is_finished = run.finished
+    if not is_finished:
+        run.subscribers.append(queue)
+
+    async def gen():
+        try:
+            for item in history_snapshot:
+                yield _format_sse(item["event"], item["data"])
+            if is_finished:
+                return
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    break
+                yield _format_sse(item["event"], item["data"])
+        finally:
+            if queue in run.subscribers:
+                run.subscribers.remove(queue)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/naukri/runs", response_model=list[NaukriRunSummary])
+async def get_naukri_runs() -> list[NaukriRunSummary]:
+    return list_naukri_runs()
+
+
+@app.get("/api/naukri/runs/{run_id}", response_model=NaukriRunDetail)
+async def get_naukri_run_detail(run_id: str) -> NaukriRunDetail:
+    detail = get_naukri_run(run_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Naukri run not found.")
+    return detail
+
+
+@app.delete("/api/naukri/runs/{run_id}")
+async def remove_naukri_run(run_id: str) -> dict[str, Any]:
+    run = active_naukri_runs.get(run_id)
+    if run and not run.finished:
+        raise HTTPException(status_code=409, detail="Stop the active Naukri run before deleting it.")
+    deleted = delete_naukri_run(run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Naukri run not found.")
+    active_naukri_runs.pop(run_id, None)
+    return {"deleted": True, "run_id": run_id}
+
+
+@app.get("/api/naukri/applications", response_model=list[NaukriApplicationRecord])
+async def get_naukri_applications() -> list[NaukriApplicationRecord]:
+    return list_naukri_applications()
+
+
+@app.delete("/api/naukri/applications/{naukri_job_id}")
+async def remove_naukri_application(naukri_job_id: str) -> dict[str, Any]:
+    deleted = delete_naukri_application(naukri_job_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Naukri application not found.")
+    return {"deleted": True, "naukri_job_id": naukri_job_id}
 
 
 if __name__ == "__main__":

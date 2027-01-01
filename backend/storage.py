@@ -22,6 +22,11 @@ from models import (
     HiringTeamMember,
     LogEntry,
     MatchedJobResult,
+    NaukriAnswerAudit,
+    NaukriApplicationRecord,
+    NaukriJobItem,
+    NaukriRunDetail,
+    NaukriRunSummary,
     QAEntry,
     RunDetail,
     RunSummary,
@@ -244,11 +249,62 @@ def init_db() -> None:
                 FOREIGN KEY (run_id) REFERENCES fresh_job_runs(run_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS naukri_runs (
+                run_id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                location TEXT NOT NULL DEFAULT '',
+                min_experience INTEGER NOT NULL DEFAULT 0,
+                max_experience INTEGER NOT NULL DEFAULT 3,
+                freshness_days INTEGER NOT NULL DEFAULT 7,
+                mode TEXT NOT NULL DEFAULT 'review',
+                status TEXT NOT NULL DEFAULT 'running',
+                filters_json TEXT NOT NULL DEFAULT '{}',
+                scraped_count INTEGER NOT NULL DEFAULT 0,
+                matched_count INTEGER NOT NULL DEFAULT 0,
+                applied_count INTEGER NOT NULL DEFAULT 0,
+                review_count INTEGER NOT NULL DEFAULT 0,
+                external_count INTEGER NOT NULL DEFAULT 0,
+                skipped_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                logs_json TEXT NOT NULL DEFAULT '[]',
+                error_message TEXT,
+                latest_screenshot_b64 TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS naukri_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                naukri_job_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                match_score INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'discovered',
+                UNIQUE(run_id, naukri_job_id),
+                FOREIGN KEY (run_id) REFERENCES naukri_runs(run_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS naukri_applications (
+                naukri_job_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                company TEXT NOT NULL DEFAULT '',
+                location TEXT NOT NULL DEFAULT '',
+                jd_url TEXT NOT NULL,
+                external_url TEXT,
+                apply_type TEXT NOT NULL DEFAULT 'direct',
+                status TEXT NOT NULL DEFAULT 'applied',
+                answers_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT '',
+                error_message TEXT,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_contacts_job_id ON contacts(job_id);
             CREATE INDEX IF NOT EXISTS idx_post_results_job_id ON post_results(job_id);
             CREATE INDEX IF NOT EXISTS idx_job_results_job_id ON job_results(job_id);
             CREATE INDEX IF NOT EXISTS idx_workday_apps_url ON workday_applications(job_url);
             CREATE INDEX IF NOT EXISTS idx_fresh_job_results_run_id ON fresh_job_results(run_id);
+            CREATE INDEX IF NOT EXISTS idx_naukri_jobs_run_id ON naukri_jobs(run_id);
             CREATE INDEX IF NOT EXISTS idx_logs_job_id ON logs(job_id);
             """
         )
@@ -284,6 +340,16 @@ def init_db() -> None:
                 finished_at = COALESCE(finished_at, ?),
                 error_message = COALESCE(error_message, 'Server restarted before scan finished.')
             WHERE status = 'running'
+            """,
+            (utc_now_iso(),),
+        )
+        conn.execute(
+            """
+            UPDATE naukri_runs
+            SET status = 'stopped',
+                finished_at = COALESCE(finished_at, ?),
+                error_message = COALESCE(error_message, 'Server restarted before Naukri run finished.')
+            WHERE status IN ('running', 'paused_login', 'paused_review')
             """,
             (utc_now_iso(),),
         )
@@ -1838,3 +1904,243 @@ def export_fresh_job_run_json(run_id: str) -> Optional[tuple[str, str]]:
     slug = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in run.role.lower()).strip("_")[:40]
     filename = f"fresh_jobs_{slug or 'run'}_{run.hours}h_{run.run_id[:8]}.json"
     return filename, json.dumps(run.model_dump(), indent=2, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# Naukri Scraper & Auto-Apply Storage
+# ---------------------------------------------------------------------------
+
+def _row_to_naukri_summary(row: sqlite3.Row) -> NaukriRunSummary:
+    return NaukriRunSummary(
+        run_id=row["run_id"],
+        role=row["role"],
+        location=row["location"],
+        min_experience=int(row["min_experience"]),
+        max_experience=int(row["max_experience"]),
+        freshness_days=int(row["freshness_days"]),
+        mode=row["mode"],
+        status=row["status"],
+        scraped_count=int(row["scraped_count"]),
+        matched_count=int(row["matched_count"]),
+        applied_count=int(row["applied_count"]),
+        review_count=int(row["review_count"]),
+        external_count=int(row["external_count"]),
+        skipped_count=int(row["skipped_count"]),
+        failed_count=int(row["failed_count"]),
+        error_message=row["error_message"],
+        latest_screenshot_b64=row["latest_screenshot_b64"],
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+    )
+
+
+def create_naukri_run(
+    *,
+    run_id: str,
+    role: str,
+    location: str,
+    min_experience: int,
+    max_experience: int,
+    freshness_days: int,
+    mode: str,
+    filters: dict[str, Any],
+) -> NaukriRunSummary:
+    started_at = utc_now_iso()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO naukri_runs (
+                run_id, role, location, min_experience, max_experience, freshness_days,
+                mode, status, filters_json, started_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)
+            """,
+            (
+                run_id, role, location, min_experience, max_experience, freshness_days,
+                mode, json.dumps(filters, ensure_ascii=False), started_at,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM naukri_runs WHERE run_id = ?", (run_id,)).fetchone()
+    return _row_to_naukri_summary(row)
+
+
+def update_naukri_run(
+    run_id: str,
+    *,
+    status: Optional[str] = None,
+    scraped_count: Optional[int] = None,
+    matched_count: Optional[int] = None,
+    applied_count: Optional[int] = None,
+    review_count: Optional[int] = None,
+    external_count: Optional[int] = None,
+    skipped_count: Optional[int] = None,
+    failed_count: Optional[int] = None,
+    error_message: Optional[str] = None,
+    latest_screenshot_b64: Optional[str] = None,
+    log_entry: Optional[LogEntry] = None,
+    finished_at: Optional[str] = None,
+) -> None:
+    with _connect() as conn:
+        sets: list[str] = []
+        vals: list[Any] = []
+        for col, val in (
+            ("status", status),
+            ("scraped_count", scraped_count),
+            ("matched_count", matched_count),
+            ("applied_count", applied_count),
+            ("review_count", review_count),
+            ("external_count", external_count),
+            ("skipped_count", skipped_count),
+            ("failed_count", failed_count),
+            ("error_message", error_message),
+            ("latest_screenshot_b64", latest_screenshot_b64),
+            ("finished_at", finished_at),
+        ):
+            if val is not None:
+                sets.append(f"{col} = ?")
+                vals.append(val)
+        if log_entry is not None:
+            row = conn.execute("SELECT logs_json FROM naukri_runs WHERE run_id = ?", (run_id,)).fetchone()
+            logs = _safe_json_list(row["logs_json"]) if row else []
+            logs.append(log_entry.model_dump())
+            if len(logs) > 400:
+                logs = logs[-400:]
+            sets.append("logs_json = ?")
+            vals.append(json.dumps(logs, ensure_ascii=False))
+        if not sets:
+            return
+        vals.append(run_id)
+        conn.execute(f"UPDATE naukri_runs SET {', '.join(sets)} WHERE run_id = ?", tuple(vals))
+        conn.commit()
+
+
+def upsert_naukri_job(run_id: str, item: NaukriJobItem) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO naukri_jobs (run_id, naukri_job_id, payload_json, match_score, status)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, naukri_job_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                match_score = excluded.match_score,
+                status = excluded.status
+            """,
+            (run_id, item.naukri_job_id, json.dumps(item.model_dump(), ensure_ascii=False), item.match_score, item.status),
+        )
+        conn.commit()
+
+
+def upsert_naukri_application(item: NaukriJobItem, notes: str = "") -> None:
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO naukri_applications (
+                naukri_job_id, title, company, location, jd_url, external_url,
+                apply_type, status, answers_json, notes, error_message, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(naukri_job_id) DO UPDATE SET
+                title = excluded.title,
+                company = excluded.company,
+                location = excluded.location,
+                jd_url = excluded.jd_url,
+                external_url = COALESCE(excluded.external_url, naukri_applications.external_url),
+                apply_type = excluded.apply_type,
+                status = excluded.status,
+                answers_json = excluded.answers_json,
+                notes = excluded.notes,
+                error_message = excluded.error_message,
+                updated_at = excluded.updated_at
+            """,
+            (
+                item.naukri_job_id,
+                item.title,
+                item.company,
+                item.location,
+                item.jd_url,
+                item.external_url,
+                item.apply_type,
+                item.status,
+                json.dumps([a.model_dump() for a in item.answers], ensure_ascii=False),
+                notes,
+                item.error_message,
+                item.checked_at or utc_now_iso(),
+            ),
+        )
+        conn.commit()
+
+
+def list_applied_naukri_job_ids() -> set[str]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT naukri_job_id FROM naukri_applications WHERE status IN ('applied')"
+        ).fetchall()
+    return {str(r["naukri_job_id"]) for r in rows}
+
+
+def list_naukri_applications(limit: int = 200) -> list[NaukriApplicationRecord]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM naukri_applications ORDER BY updated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    out: list[NaukriApplicationRecord] = []
+    for r in rows:
+        ans = [NaukriAnswerAudit(**a) for a in _safe_json_list(r["answers_json"]) if isinstance(a, dict)]
+        out.append(
+            NaukriApplicationRecord(
+                naukri_job_id=r["naukri_job_id"],
+                title=r["title"],
+                company=r["company"],
+                location=r["location"],
+                jd_url=r["jd_url"],
+                external_url=r["external_url"],
+                apply_type=r["apply_type"],
+                status=r["status"],
+                answers=ans,
+                notes=r["notes"],
+                error_message=r["error_message"],
+                updated_at=r["updated_at"],
+            )
+        )
+    return out
+
+
+def delete_naukri_application(naukri_job_id: str) -> bool:
+    with _connect() as conn:
+        cursor = conn.execute("DELETE FROM naukri_applications WHERE naukri_job_id = ?", (naukri_job_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def list_naukri_runs(limit: int = 40) -> list[NaukriRunSummary]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM naukri_runs ORDER BY started_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_row_to_naukri_summary(r) for r in rows]
+
+
+def get_naukri_run(run_id: str) -> Optional[NaukriRunDetail]:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM naukri_runs WHERE run_id = ?", (run_id,)).fetchone()
+        if not row:
+            return None
+        jrows = conn.execute(
+            "SELECT payload_json FROM naukri_jobs WHERE run_id = ? ORDER BY match_score DESC",
+            (run_id,),
+        ).fetchall()
+    summary = _row_to_naukri_summary(row)
+    jobs = [NaukriJobItem(**json.loads(r["payload_json"])) for r in jrows]
+    order = {"applied": 0, "ready_review": 1, "external_saved": 2, "matched": 3, "failed": 4, "discovered": 5, "skipped": 6}
+    jobs.sort(key=lambda j: (order.get(j.status, 9), -j.match_score))
+    filters = json.loads(row["filters_json"] or "{}") if row["filters_json"] else {}
+    logs = [LogEntry(**x) for x in _safe_json_list(row["logs_json"]) if isinstance(x, dict)]
+    return NaukriRunDetail(**summary.model_dump(), filters=filters, jobs=jobs, logs=logs)
+
+
+def delete_naukri_run(run_id: str) -> bool:
+    with _connect() as conn:
+        cursor = conn.execute("DELETE FROM naukri_runs WHERE run_id = ?", (run_id,))
+        conn.commit()
+        return cursor.rowcount > 0
