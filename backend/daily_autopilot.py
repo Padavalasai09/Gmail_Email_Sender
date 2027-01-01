@@ -53,7 +53,8 @@ from storage import (  # noqa: E402
 
 TARGET_ROLE = "Data Engineer"
 USER_NAME = "Padavala Sai"
-USER_EMAIL = "padavalasai851@gmail.com"
+USER_EMAIL = "padavalasai851@gmail.com"           # Receives daily autopilot reports
+OUTREACH_EMAIL = "sainaidua09@gmail.com"          # Sends outreach emails to hiring managers
 USER_PHONE = "+91 8519960659"
 USER_LINKEDIN = "https://www.linkedin.com/in/padavalasai/"
 MAX_EXP_MIN_ALLOWED = 1.5   # Reject roles whose MINIMUM experience > 1.5 yrs (e.g. 2+, 3-5, 5-8)
@@ -203,14 +204,23 @@ def _send_gmail_smtp(
     html_body: str,
     plain_body: str,
     attachment_path: Optional[Path] = None,
+    sender_override: Optional[str] = None,
+    password_env_key: str = "GMAIL_APP_PASSWORD",
+    sender_env_key: str = "GMAIL_SENDER_EMAIL",
 ) -> tuple[bool, str]:
-    app_pw = (env.get("GMAIL_APP_PASSWORD") or os.environ.get("GMAIL_APP_PASSWORD") or "").replace(" ", "").strip()
-    sender = (env.get("GMAIL_SENDER_EMAIL") or os.environ.get("GMAIL_SENDER_EMAIL") or USER_EMAIL).strip()
+    app_pw = (env.get(password_env_key) or os.environ.get(password_env_key) or "").replace(" ", "").strip()
+    sender = (
+        sender_override
+        or env.get(sender_env_key)
+        or os.environ.get(sender_env_key)
+        or USER_EMAIL
+    ).strip()
     if not app_pw:
-        return False, "GMAIL_APP_PASSWORD not set in .env.local (report saved locally)."
+        return False, f"{password_env_key} not set in .env.local for {sender} (skipped sending)."
 
     msg = MIMEMultipart("mixed")
     msg["From"] = f"{USER_NAME} <{sender}>"
+    msg["Reply-To"] = sender
     msg["To"] = to_email
     msg["Subject"] = subject
 
@@ -235,7 +245,7 @@ def _send_gmail_smtp(
         return False, str(exc)[:220]
 
 
-def _compose_hiring_manager_email(role_title: str, company: str) -> tuple[str, str, str]:
+def _compose_hiring_manager_email(role_title: str, company: str, contact_email: str = OUTREACH_EMAIL) -> tuple[str, str, str]:
     co = company.strip() or "your team"
     rl = role_title.strip() or "Data Engineer"
     subject = f"Application for {rl} — {USER_NAME} (Python, SQL, PySpark, Databricks | 1.5 yrs)"
@@ -246,7 +256,7 @@ def _compose_hiring_manager_email(role_title: str, company: str) -> tuple[str, s
         f"building scalable ETL/ELT pipelines with Python, SQL, PySpark, Databricks, and Azure Data Factory.\n\n"
         f"I have attached my resume ({USER_NAME.replace(' ', '_')}_Data_Engineer.pdf) for your review. "
         f"Would love to connect if my profile fits what you're looking for.\n\n"
-        f"Best regards,\n{USER_NAME}\nPhone: {USER_PHONE}\nEmail: {USER_EMAIL}\n"
+        f"Best regards,\n{USER_NAME}\nPhone: {USER_PHONE}\nEmail: {contact_email}\n"
     )
     html_body = (
         f"<div style='font-family:Inter,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1e293b;'>"
@@ -255,7 +265,7 @@ def _compose_hiring_manager_email(role_title: str, company: str) -> tuple[str, s
         f"I currently work at <strong>Infosys</strong> as a Digital Specialist Programmer (nearly 1.5 years of hands-on experience) "
         f"building scalable ETL/ELT pipelines with <strong>Python, SQL, PySpark, Databricks, and Azure Data Factory</strong>.</p>"
         f"<p>I've attached my resume for your review and would be glad to connect if my profile fits your team.</p>"
-        f"<p>Best regards,<br/><strong>{USER_NAME}</strong><br/>{USER_PHONE} &middot; {USER_EMAIL}</p>"
+        f"<p>Best regards,<br/><strong>{USER_NAME}</strong><br/>{USER_PHONE} &middot; {html.escape(contact_email)}</p>"
         f"</div>"
     )
     return subject, plain, html_body
@@ -618,7 +628,8 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
         if em in seen_batch:
             continue
         seen_batch.add(em)
-        subject, plain, body_html = _compose_hiring_manager_email(hm["role"], hm["company"])
+        outreach_sender = (env.get("GMAIL_OUTREACH_EMAIL") or OUTREACH_EMAIL).strip()
+        subject, plain, body_html = _compose_hiring_manager_email(hm["role"], hm["company"], contact_email=outreach_sender)
         if dry_run:
             hm_emailed.append({**hm, "status": "dry-run"})
             continue
@@ -629,14 +640,17 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
             html_body=body_html,
             plain_body=plain,
             attachment_path=resume_pdf,
+            sender_override=outreach_sender,
+            password_env_key="GMAIL_OUTREACH_APP_PASSWORD",
+            sender_env_key="GMAIL_OUTREACH_EMAIL",
         )
         if ok:
             _mark_emailed(em, hm["company"], hm["role"], hm["source"], hm["url"])
-            hm_emailed.append({**hm, "status": "emailed"})
+            hm_emailed.append({**hm, "status": f"emailed from {outreach_sender}"})
         else:
-            hm_emailed.append({**hm, "status": f"not sent: {status_msg[:60]}"})
-            if "GMAIL_APP_PASSWORD" in status_msg and not any("GMAIL_APP_PASSWORD" in w for w in warnings):
-                warnings.append("Add GMAIL_APP_PASSWORD to .env.local to enable unattended email sending.")
+            hm_emailed.append({**hm, "status": f"not sent: {status_msg[:70]}"})
+            if "GMAIL_OUTREACH_APP_PASSWORD" in status_msg and not any("GMAIL_OUTREACH_APP_PASSWORD" in w for w in warnings):
+                warnings.append(f"Add GMAIL_OUTREACH_APP_PASSWORD for {outreach_sender} in .env.local to send hiring-manager outreach emails.")
 
     # Mark reported external links (deduped across future runs)
     dedup_ext: list[dict[str, str]] = []
