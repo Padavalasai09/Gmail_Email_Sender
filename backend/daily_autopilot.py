@@ -56,7 +56,6 @@ USER_NAME = "Padavala Sai"
 USER_EMAIL = "padavalasai851@gmail.com"           # Receives daily autopilot reports
 OUTREACH_EMAIL = "sainaidua09@gmail.com"          # Sends outreach emails to hiring managers
 USER_PHONE = "+91 8519960659"
-USER_LINKEDIN = "https://www.linkedin.com/in/padavalasai/"
 MAX_EXP_MIN_ALLOWED = 1.5   # Reject roles whose MINIMUM experience > 1.5 yrs (e.g. 2+, 3-5, 5-8)
 MAX_HIRING_EMAILS_PER_RUN = 10
 MAX_NAUKRI_APPLY_PER_RUN = 10
@@ -245,28 +244,117 @@ def _send_gmail_smtp(
         return False, str(exc)[:220]
 
 
-def _compose_hiring_manager_email(role_title: str, company: str, contact_email: str = OUTREACH_EMAIL) -> tuple[str, str, str]:
-    co = company.strip() or "your team"
-    rl = role_title.strip() or "Data Engineer"
-    subject = f"Application for {rl} — {USER_NAME} (Python, SQL, PySpark, Databricks | 1.5 yrs)"
+USER_LINKEDIN = "https://www.linkedin.com/in/padavala-sai-707969259/"
+
+
+def _extract_job_id(text: str, url: str) -> str:
+    combined = f"{url} {text}"
+    m = re.search(r"(?:job[\s_-]?id|req(?:uisition)?[\s_-]?id|jk|jobid)\s*[:=#]?\s*([A-Z0-9-]{4,24})", combined, re.I)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"\b((?:JR|REQ|R-|JOB)[A-Z0-9-]{4,18})\b", combined)
+    if m2:
+        return m2.group(1)
+    m3 = re.search(r"jobs?/(\d{6,14})\b", url or "")
+    if m3:
+        return m3.group(1)
+    return ""
+
+
+def _compose_hiring_manager_email(
+    role_title: str,
+    company: str,
+    contact_email: str = OUTREACH_EMAIL,
+    job_id: str = "",
+    job_url: str = "",
+    template_mode: str = "auto",  # auto | job | general
+) -> tuple[str, str, str]:
+    co = (company or "").strip()
+    rl = (role_title or "").strip() or "Data Engineer"
+    jid = (job_id or "").strip()
+    jurl = (job_url or "").strip()
+
+    use_job_template = (
+        template_mode == "job"
+        or (template_mode == "auto" and bool(co or jid or jurl))
+    )
+
+    if use_job_template:
+        subject = f"Application for {rl} Opportunities" + (f" - {co}" if co else "") + (f" ({jid})" if jid else "")
+        details_lines = []
+        if co:
+            details_lines.append(f"- Company: {co}")
+        details_lines.append(f"- Position: {rl}")
+        if jid:
+            details_lines.append(f"- Job ID: {jid}")
+        if jurl:
+            details_lines.append(f"- Job URL: {jurl}")
+        details_plain = "\n".join(details_lines)
+        details_html = "".join(f"<li>{html.escape(line[2:])}</li>" for line in details_lines)
+        company_phrase = f" at {co}" if co else ""
+        company_phrase_html = f" at <strong>{html.escape(co)}</strong>" if co else ""
+
+        plain = (
+            "Hello,\n\n"
+            "I hope you are doing well.\n\n"
+            f"I came across an opportunity for the {rl} position{company_phrase} and wanted to reach out regarding this opening.\n\n"
+            "I have nearly 1.5 years of experience in Data Engineering and am currently working at Infosys as a Digital Specialist Programmer. "
+            "My technical experience includes Python, SQL, PySpark, Databricks, Azure Data Factory, and building scalable ETL/ELT pipelines.\n\n"
+            f"Job Details:\n{details_plain}\n\n"
+            "I would be grateful if you could consider referring me for this opportunity. I have attached my updated resume for your reference.\n\n"
+            "Thank you for your valuable time and support. I really appreciate your consideration.\n\n"
+            "Best regards,\n"
+            "Padavala Sai\n"
+            "Data Engineer\n"
+            "Phone: 8519960659\n"
+            f"LinkedIn: {USER_LINKEDIN}\n"
+        )
+        html_body = (
+            "<div style='font-family:Inter,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1e293b;'>"
+            "<p>Hello,</p>"
+            "<p>I hope you are doing well.</p>"
+            f"<p>I came across an opportunity for the <strong>{html.escape(rl)}</strong> position{company_phrase_html} and wanted to reach out regarding this opening.</p>"
+            "<p>I have nearly 1.5 years of experience in Data Engineering and am currently working at Infosys as a Digital Specialist Programmer. "
+            "My technical experience includes Python, SQL, PySpark, Databricks, Azure Data Factory, and building scalable ETL/ELT pipelines.</p>"
+            f"<p><strong>Job Details:</strong></p><ul style='margin-top:4px;'>{details_html}</ul>"
+            "<p>I would be grateful if you could consider referring me for this opportunity. I have attached my updated resume for your reference.</p>"
+            "<p>Thank you for your valuable time and support. I really appreciate your consideration.</p>"
+            f"<p>Best regards,<br/><strong>Padavala Sai</strong><br/>Data Engineer<br/>Phone: 8519960659<br/>"
+            f"LinkedIn: <a href='{USER_LINKEDIN}'>{USER_LINKEDIN}</a></p>"
+            "</div>"
+        )
+        return subject, plain, html_body
+
+    # General Data Engineer template (matches MESSAGE_TEMPLATES["data-engineer"] verbatim)
+    subject = "Application for Data Engineer Opportunities"
     plain = (
-        f"Hi Hiring Team,\n\n"
-        f"I came across the {rl} opening at {co} and would love to be considered. "
-        f"I currently work at Infosys as a Digital Specialist Programmer (nearly 1.5 years of hands-on experience) "
-        f"building scalable ETL/ELT pipelines with Python, SQL, PySpark, Databricks, and Azure Data Factory.\n\n"
-        f"I have attached my resume ({USER_NAME.replace(' ', '_')}_Data_Engineer.pdf) for your review. "
-        f"Would love to connect if my profile fits what you're looking for.\n\n"
-        f"Best regards,\n{USER_NAME}\nPhone: {USER_PHONE}\nEmail: {contact_email}\n"
+        "Hello,\n\n"
+        "I hope you are doing well.\n\n"
+        "I am reaching out to explore potential Data Engineer opportunities at your organization. "
+        "I have nearly 1.5 years of experience in Data Engineering and am currently working at Infosys as a Digital Specialist Programmer.\n\n"
+        "I have hands-on experience with Python, SQL, PySpark, Databricks, Azure Data Factory, and building ETL/ELT pipelines.\n\n"
+        "I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. "
+        "I have attached my updated resume for your reference.\n\n"
+        "Thank you for your time and support. I really appreciate your consideration.\n\n"
+        "Best regards,\n"
+        "Padavala Sai\n"
+        "Data Engineer\n"
+        "Phone: 8519960659\n"
+        f"LinkedIn: {USER_LINKEDIN}\n"
     )
     html_body = (
-        f"<div style='font-family:Inter,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1e293b;'>"
-        f"<p>Hi Hiring Team,</p>"
-        f"<p>I came across the <strong>{html.escape(rl)}</strong> opening at <strong>{html.escape(co)}</strong> and would love to be considered. "
-        f"I currently work at <strong>Infosys</strong> as a Digital Specialist Programmer (nearly 1.5 years of hands-on experience) "
-        f"building scalable ETL/ELT pipelines with <strong>Python, SQL, PySpark, Databricks, and Azure Data Factory</strong>.</p>"
-        f"<p>I've attached my resume for your review and would be glad to connect if my profile fits your team.</p>"
-        f"<p>Best regards,<br/><strong>{USER_NAME}</strong><br/>{USER_PHONE} &middot; {html.escape(contact_email)}</p>"
-        f"</div>"
+        "<div style='font-family:Inter,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1e293b;'>"
+        "<p>Hello,</p>"
+        "<p>I hope you are doing well.</p>"
+        "<p>I am reaching out to explore potential Data Engineer opportunities at your organization. "
+        "I have nearly 1.5 years of experience in Data Engineering and am currently working at Infosys as a Digital Specialist Programmer.</p>"
+        "<p>I have hands-on experience with Python, SQL, PySpark, Databricks, Azure Data Factory, and building ETL/ELT pipelines.</p>"
+        "<p>I would be grateful if you could let me know about any suitable openings or consider referring me for relevant opportunities. "
+        "I have attached my updated resume for your reference.</p>"
+        "<p>Thank you for your time and support. I really appreciate your consideration.</p>"
+        f"<p>Best regards,<br/><strong>Padavala Sai</strong><br/>Data Engineer<br/>Phone: 8519960659<br/>"
+        f"LinkedIn: <a href='{USER_LINKEDIN}'>{USER_LINKEDIN}</a></p>"
+        "</div>"
     )
     return subject, plain, html_body
 
@@ -450,6 +538,7 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                     "exp": exp_label,
                     "source": str(j.get("source_label") or "Job Discovery"),
                     "url": apply_url,
+                    "job_id": _extract_job_id(snippet, apply_url),
                 })
 
     # ------------------------------------------------------------------
@@ -580,6 +669,7 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                             "exp": exp_label,
                             "source": "LinkedIn Hiring Post",
                             "url": p_url,
+                            "job_id": _extract_job_id(p_text, p_url),
                         })
                 apply_lnk = str(getattr(post, "apply_link", "") or "").strip()
                 if apply_lnk and not _already_reported_external(apply_lnk):
@@ -629,7 +719,13 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
             continue
         seen_batch.add(em)
         outreach_sender = (env.get("GMAIL_OUTREACH_EMAIL") or OUTREACH_EMAIL).strip()
-        subject, plain, body_html = _compose_hiring_manager_email(hm["role"], hm["company"], contact_email=outreach_sender)
+        subject, plain, body_html = _compose_hiring_manager_email(
+            hm["role"],
+            hm["company"],
+            contact_email=outreach_sender,
+            job_id=hm.get("job_id", ""),
+            job_url=hm.get("url", ""),
+        )
         if dry_run:
             hm_emailed.append({**hm, "status": "dry-run"})
             continue
