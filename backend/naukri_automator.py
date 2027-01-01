@@ -1058,17 +1058,16 @@ async def run_naukri_scrape_and_apply(
     if req.mode == "scrape_only" or not matched_queue:
         return counts
 
-    # Apply loop (capped safely by req.max_apply)
+    # Apply loop — apply cap counts ONLY real direct apply attempts (not external redirects or already-applied).
     applied_or_attempted = 0
-    for item in matched_queue:
+    for idx, item in enumerate(matched_queue, start=1):
         if stop_event.is_set():
             break
         if applied_or_attempted >= req.max_apply:
-            await on_log("info", f"Reached per-run apply cap ({req.max_apply}). Stopping cleanly.")
+            await on_log("info", f"Reached per-run apply cap ({req.max_apply} direct applications). Stopping cleanly.")
             break
 
-        applied_or_attempted += 1
-        await on_log("info", f"[{applied_or_attempted}/{min(len(matched_queue), req.max_apply)}] Opening: {item.title} @ {item.company}")
+        await on_log("info", f"[{idx}/{len(matched_queue)} • applied {applied_or_attempted}/{req.max_apply}] Checking: {item.title} @ {item.company}")
 
         try:
             await page.goto(item.jd_url, wait_until="domcontentloaded", timeout=35000)
@@ -1139,6 +1138,7 @@ async def run_naukri_scrape_and_apply(
                 continue
 
             item.apply_type = "direct"
+            applied_or_attempted += 1
             if req.mode == "review":
                 # In review mode, stop after opening & capturing JD preview so user approves submit
                 shot = await _capture_screenshot_b64(page)
@@ -1151,9 +1151,49 @@ async def run_naukri_scrape_and_apply(
                 await on_log("info", f"Ready for review: {item.title} @ {item.company} (mode=review)")
             else:
                 # Click direct Apply button
-                apply_btn = page.locator('#apply-button, button:has-text("Apply"):not(:has-text("company"))').first
+                apply_btn = page.locator(
+                    '#apply-button, button[id*="apply-button"], button:has-text("Apply"):not(:has-text("company"))'
+                ).first
                 await apply_btn.click(timeout=8000)
-                await asyncio.sleep(2.0)
+
+                # Wait briefly for external tab, chatbot drawer, or Naukri confirmation page/banner.
+                submitted = False
+                for _wait in range(4):
+                    await asyncio.sleep(1.2)
+                    if len(page.context.pages) > 1:
+                        break
+                    cur_url = (page.url or "").lower()
+                    if "saveapply" in cur_url or "applied=true" in cur_url or "myapply" in cur_url:
+                        submitted = True
+                        break
+                    has_drawer = await page.evaluate(
+                        """() => {
+                            const d = document.querySelector('.chatbot_Drawer, [class*="chatbot_Drawer"], [id*="chatBot"]');
+                            return !!(d && d.offsetParent !== null);
+                        }"""
+                    )
+                    if has_drawer:
+                        break
+                    has_applied = await page.evaluate(
+                        """() => {
+                            const body = (document.body?.innerText || '').toLowerCase();
+                            if (
+                                body.includes('successfully applied') ||
+                                body.includes('you have already applied') ||
+                                body.includes('applied to this job') ||
+                                body.includes('applied to ') ||
+                                body.includes('application submitted') ||
+                                body.includes('thank you for applying')
+                            ) return true;
+                            if (document.querySelector('#already-applied, .already-applied')) return true;
+                            const btn = document.querySelector('#apply-button, button[id*="apply-button"]');
+                            if (btn && (btn.textContent || '').trim().toLowerCase() === 'applied') return true;
+                            return false;
+                        }"""
+                    )
+                    if has_applied:
+                        submitted = True
+                        break
 
                 # Check if external tab opened
                 if len(page.context.pages) > 1:
@@ -1164,6 +1204,7 @@ async def run_naukri_scrape_and_apply(
                         item.apply_type = "workday" if is_workday_url(ext_url) else "external"
                         item.status = "external_saved"
                         counts["external"] += 1
+                        applied_or_attempted = max(0, applied_or_attempted - 1)
                         with suppress(Exception):
                             await ext_page.close()
                         item.checked_at = utc_now_iso()
@@ -1171,23 +1212,33 @@ async def run_naukri_scrape_and_apply(
                         await on_log("info", f"Opened external portal ({item.apply_type}): {ext_url[:80]}")
                         continue
 
-                submitted, ans_list, needs_review = await _handle_chatbot_drawer(
-                    page=page,
-                    profile=profile,
-                    role=req.candidate_role,
-                    job_title=item.title,
-                    company=item.company,
-                    use_ai=req.use_ai_for_unknown,
-                    auto_submit=True,
-                    on_log=on_log,
-                )
+                ans_list: list[NaukriAnswerAudit] = []
+                needs_review = False
+                if not submitted:
+                    submitted, ans_list, needs_review = await _handle_chatbot_drawer(
+                        page=page,
+                        profile=profile,
+                        role=req.candidate_role,
+                        job_title=item.title,
+                        company=item.company,
+                        use_ai=req.use_ai_for_unknown,
+                        auto_submit=True,
+                        on_log=on_log,
+                    )
                 item.answers = ans_list
 
                 if not submitted and not needs_review:
-                    # Double check page body for confirmation
                     with suppress(Exception):
+                        cur_url = (page.url or "").lower()
                         body_low = (await page.locator("body").inner_text(timeout=3000)).lower()
-                        if "successfully applied" in body_low or "already applied" in body_low or "applied to this job" in body_low:
+                        if (
+                            "saveapply" in cur_url
+                            or "successfully applied" in body_low
+                            or "already applied" in body_low
+                            or "applied to this job" in body_low
+                            or "application submitted" in body_low
+                            or "thank you for applying" in body_low
+                        ):
                             submitted = True
 
                 shot = await _capture_screenshot_b64(page)
