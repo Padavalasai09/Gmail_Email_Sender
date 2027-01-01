@@ -1,0 +1,712 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import html
+import json
+import os
+import re
+import smtplib
+import sqlite3
+import sys
+import urllib.error
+import urllib.request
+from contextlib import suppress
+from datetime import datetime, timezone
+from email import encoders
+from email.mime.base import MIMEBase
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from pathlib import Path
+from typing import Any, Optional
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
+BASE_DIR = Path(__file__).resolve().parent
+ROOT_DIR = BASE_DIR.parent
+ENV_LOCAL = ROOT_DIR / ".env.local"
+DB_PATH = BASE_DIR / "data" / "runs.db"
+REPORTS_DIR = BASE_DIR / "data" / "reports"
+RESUME_FALLBACK_DIR = BASE_DIR / "data" / "tmp_resumes"
+
+sys.path.insert(0, str(BASE_DIR))
+
+from job_matcher import parse_job_experience, title_matches_query  # noqa: E402
+from models import NaukriSearchRequest  # noqa: E402
+from naukri_automator import (  # noqa: E402
+    NaukriBrowserManager,
+    refresh_naukri_profile,
+    run_naukri_scrape_and_apply,
+)
+from scraper import BrowserManager, run_linkedin_post_scrape  # noqa: E402
+from storage import (  # noqa: E402
+    init_db,
+    list_applied_naukri_job_ids,
+    upsert_naukri_application,
+    utc_now_iso,
+)
+
+# ---------------------------------------------------------------------------
+# Candidate & Target Defaults (Padavala Sai — Data Engineer, 0–1.5 yrs)
+# ---------------------------------------------------------------------------
+
+TARGET_ROLE = "Data Engineer"
+USER_NAME = "Padavala Sai"
+USER_EMAIL = "padavalasai851@gmail.com"
+USER_PHONE = "+91 8519960659"
+USER_LINKEDIN = "https://www.linkedin.com/in/padavalasai/"
+MAX_EXP_MIN_ALLOWED = 1.5   # Reject roles whose MINIMUM experience > 1.5 yrs (e.g. 2+, 3-5, 5-8)
+MAX_HIRING_EMAILS_PER_RUN = 10
+MAX_NAUKRI_APPLY_PER_RUN = 10
+CLOUD_SCAN_URL = "https://gmail-email-sender-six.vercel.app/api/fresh-jobs/scan"
+
+
+def _load_env_local() -> dict[str, str]:
+    vals: dict[str, str] = {}
+    if ENV_LOCAL.exists():
+        for line in ENV_LOCAL.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip().strip('"').strip("'")
+    return vals
+
+
+def _find_resume_pdf() -> Optional[Path]:
+    direct = RESUME_FALLBACK_DIR / "Padavala_Sai_Data_Engineer.pdf"
+    if direct.exists():
+        return direct
+    if RESUME_FALLBACK_DIR.exists():
+        matches = sorted(RESUME_FALLBACK_DIR.glob("*Data_Engineer*.pdf"))
+        if matches:
+            return matches[0]
+        pdfs = sorted(RESUME_FALLBACK_DIR.glob("*.pdf"))
+        if pdfs:
+            return pdfs[0]
+    return None
+
+
+def _ensure_autopilot_tables() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS autopilot_sent_emails (
+                email TEXT PRIMARY KEY,
+                company TEXT NOT NULL DEFAULT '',
+                role_title TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                post_url TEXT NOT NULL DEFAULT '',
+                sent_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS autopilot_sent_external (
+                apply_url TEXT PRIMARY KEY,
+                company TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                experience_text TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                sent_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS autopilot_runs (
+                run_id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                slot TEXT NOT NULL DEFAULT 'manual',
+                dry_run INTEGER NOT NULL DEFAULT 0,
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                report_path TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+        conn.commit()
+
+
+def _already_emailed(email: str) -> bool:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM autopilot_sent_emails WHERE LOWER(email) = LOWER(?)", (email.strip(),)
+        ).fetchone()
+    return row is not None
+
+
+def _mark_emailed(email: str, company: str, role_title: str, source: str, post_url: str) -> None:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO autopilot_sent_emails (email, company, role_title, source, post_url, sent_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (email.strip().lower(), company, role_title, source, post_url, utc_now_iso()),
+        )
+        conn.commit()
+
+
+def _already_reported_external(url: str) -> bool:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM autopilot_sent_external WHERE apply_url = ?", (url.strip(),)
+        ).fetchone()
+    return row is not None
+
+
+def _mark_reported_external(url: str, company: str, title: str, exp_text: str, source: str) -> None:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO autopilot_sent_external (apply_url, company, title, experience_text, source, sent_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (url.strip(), company, title, exp_text, source, utc_now_iso()),
+        )
+        conn.commit()
+
+
+def _is_strictly_relevant(title: str, exp_text: str, full_text: str) -> tuple[bool, str]:
+    """Strict Data Engineer + 0–1.5 yrs check (rejects 2+, 3-5, 5-8, unrelated roles)."""
+    if not title_matches_query(title or "", TARGET_ROLE):
+        # For LinkedIn posts where title might be empty, check post body for Data Engineer
+        if not title and "data engineer" not in (full_text or "").lower():
+            return False, "Role not Data Engineer"
+        if title:
+            return False, f"Title mismatch ({title[:40]})"
+
+    exp_info = parse_job_experience(f"{exp_text} {full_text}")
+    j_min = exp_info.get("min_years")
+    j_max = exp_info.get("max_years")
+    if j_min is not None and j_min > MAX_EXP_MIN_ALLOWED:
+        return False, f"Exp too high ({exp_info.get('text') or f'{j_min}+ yrs'})"
+    if j_max is not None and j_max < 0:
+        return False, "Invalid experience"
+    return True, exp_info.get("text") or "Unspecified (0–1.5 yrs ok)"
+
+
+def _is_bad_email(email: str) -> bool:
+    low = email.strip().lower()
+    if not re.match(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$", low):
+        return True
+    bad_local = ("noreply", "no-reply", "donotreply", "example", "test", "support", "info@", "sales@", "billing", "privacy", "legal")
+    if any(b in low for b in bad_local):
+        return True
+    bad_dom = ("sentry.io", "wixpress.com", "schema.org", "example.com", "naukri.com", "linkedin.com", "indeed.com")
+    if any(low.endswith(d) for d in bad_dom):
+        return True
+    return False
+
+
+def _send_gmail_smtp(
+    *,
+    env: dict[str, str],
+    to_email: str,
+    subject: str,
+    html_body: str,
+    plain_body: str,
+    attachment_path: Optional[Path] = None,
+) -> tuple[bool, str]:
+    app_pw = (env.get("GMAIL_APP_PASSWORD") or os.environ.get("GMAIL_APP_PASSWORD") or "").replace(" ", "").strip()
+    sender = (env.get("GMAIL_SENDER_EMAIL") or os.environ.get("GMAIL_SENDER_EMAIL") or USER_EMAIL).strip()
+    if not app_pw:
+        return False, "GMAIL_APP_PASSWORD not set in .env.local (report saved locally)."
+
+    msg = MIMEMultipart("mixed")
+    msg["From"] = f"{USER_NAME} <{sender}>"
+    msg["To"] = to_email
+    msg["Subject"] = subject
+
+    alt = MIMEMultipart("alternative")
+    alt.attach(MIMEText(plain_body, "plain", "utf-8"))
+    alt.attach(MIMEText(html_body, "html", "utf-8"))
+    msg.attach(alt)
+
+    if attachment_path and attachment_path.exists():
+        part = MIMEBase("application", "pdf")
+        part.set_payload(attachment_path.read_bytes())
+        encoders.encode_base64(part)
+        part.add_header("Content-Disposition", f'attachment; filename="{attachment_path.name}"')
+        msg.attach(part)
+
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=25) as srv:
+            srv.login(sender, app_pw)
+            srv.sendmail(sender, [to_email], msg.as_string())
+        return True, "sent"
+    except Exception as exc:
+        return False, str(exc)[:220]
+
+
+def _compose_hiring_manager_email(role_title: str, company: str) -> tuple[str, str, str]:
+    co = company.strip() or "your team"
+    rl = role_title.strip() or "Data Engineer"
+    subject = f"Application for {rl} — {USER_NAME} (Python, SQL, PySpark, Databricks | 1.5 yrs)"
+    plain = (
+        f"Hi Hiring Team,\n\n"
+        f"I came across the {rl} opening at {co} and would love to be considered. "
+        f"I currently work at Infosys as a Digital Specialist Programmer (nearly 1.5 years of hands-on experience) "
+        f"building scalable ETL/ELT pipelines with Python, SQL, PySpark, Databricks, and Azure Data Factory.\n\n"
+        f"I have attached my resume ({USER_NAME.replace(' ', '_')}_Data_Engineer.pdf) for your review. "
+        f"Would love to connect if my profile fits what you're looking for.\n\n"
+        f"Best regards,\n{USER_NAME}\nPhone: {USER_PHONE}\nEmail: {USER_EMAIL}\n"
+    )
+    html_body = (
+        f"<div style='font-family:Inter,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1e293b;'>"
+        f"<p>Hi Hiring Team,</p>"
+        f"<p>I came across the <strong>{html.escape(rl)}</strong> opening at <strong>{html.escape(co)}</strong> and would love to be considered. "
+        f"I currently work at <strong>Infosys</strong> as a Digital Specialist Programmer (nearly 1.5 years of hands-on experience) "
+        f"building scalable ETL/ELT pipelines with <strong>Python, SQL, PySpark, Databricks, and Azure Data Factory</strong>.</p>"
+        f"<p>I've attached my resume for your review and would be glad to connect if my profile fits your team.</p>"
+        f"<p>Best regards,<br/><strong>{USER_NAME}</strong><br/>{USER_PHONE} &middot; {USER_EMAIL}</p>"
+        f"</div>"
+    )
+    return subject, plain, html_body
+
+
+def _run_cloud_job_discovery() -> dict[str, Any]:
+    payload = json.dumps({
+        "role": TARGET_ROLE,
+        "min_experience": 0,
+        "max_experience": 1.5,
+        "hours": 24,
+        "location": "India",
+        "include_remote_global": True,
+        "strict_title_match": True,
+        "exp_mode": "include-unspecified",
+        "small_orgs_only": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        CLOUD_SCAN_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=55) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception as exc:
+        return {"error": str(exc), "results": []}
+
+
+def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
+    now_ist = report["finished_at_ist"]
+    slot = report["slot"]
+    naukri_refresh = report["naukri_refresh"]
+    naukri_applied = report["naukri_applied"]
+    hm_emailed = report["hiring_managers_emailed"]
+    ext_links = report["external_links"]
+    warnings = report["warnings"]
+
+    def _rows(items: list[str]) -> str:
+        if not items:
+            return "<tr><td style='padding:10px;color:#64748b;'>None this run.</td></tr>"
+        return "".join(items)
+
+    naukri_rows = [
+        f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{html.escape(j['title'])}</strong><br/>"
+        f"<span style='color:#64748b;font-size:12px;'>{html.escape(j['company'])} &middot; {html.escape(j.get('exp',''))}</span></td>"
+        f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><a href='{html.escape(j['url'])}'>Open JD</a></td></tr>"
+        for j in naukri_applied
+    ]
+    hm_rows = [
+        f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{html.escape(h['email'])}</strong><br/>"
+        f"<span style='color:#64748b;font-size:12px;'>{html.escape(h['company'])} &middot; {html.escape(h['role'])} ({html.escape(h['exp'])})</span></td>"
+        f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;'>{html.escape(h['status'])}</td></tr>"
+        for h in hm_emailed
+    ]
+    ext_rows = [
+        f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{html.escape(e['title'])}</strong><br/>"
+        f"<span style='color:#64748b;font-size:12px;'>{html.escape(e['company'])} &middot; {html.escape(e['exp'])} &middot; {html.escape(e['source'])}</span></td>"
+        f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><a href='{html.escape(e['url'])}' style='color:#4f46e5;font-weight:700;'>Apply Externally &rarr;</a></td></tr>"
+        for e in ext_links
+    ]
+    warn_html = ""
+    if warnings:
+        warn_html = (
+            "<div style='background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:12px;margin-top:16px;color:#92400e;'>"
+            "<strong>Warnings / Action Needed:</strong><ul>"
+            + "".join(f"<li>{html.escape(w)}</li>" for w in warnings)
+            + "</ul></div>"
+        )
+
+    html_out = f"""
+    <div style='font-family:Inter,Arial,sans-serif;max-width:720px;margin:0 auto;color:#0f172a;background:#f8fafc;padding:20px;border-radius:14px;'>
+      <div style='background:linear-gradient(135deg,#0f172a,#312e81);color:#fff;padding:20px 24px;border-radius:12px;'>
+        <div style='font-size:11px;letter-spacing:0.1em;text-transform:uppercase;opacity:0.8;'>Daily Job Autopilot &middot; {html.escape(slot)}</div>
+        <h2 style='margin:6px 0 4px;'>Data Engineer (0&ndash;1.5 yrs) Report</h2>
+        <div style='font-size:13px;opacity:0.9;'>Completed at {html.escape(now_ist)} IST</div>
+      </div>
+
+      <table style='width:100%;margin:16px 0;border-collapse:separate;border-spacing:8px 0;'>
+        <tr>
+          <td style='background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px;text-align:center;'>
+            <div style='font-size:22px;font-weight:800;color:#4f46e5;'>{len(naukri_applied)}</div>
+            <div style='font-size:11px;color:#64748b;'>Naukri Applied</div>
+          </td>
+          <td style='background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px;text-align:center;'>
+            <div style='font-size:22px;font-weight:800;color:#059669;'>{len(hm_emailed)}</div>
+            <div style='font-size:11px;color:#64748b;'>Hiring Mgrs Emailed</div>
+          </td>
+          <td style='background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px;text-align:center;'>
+            <div style='font-size:22px;font-weight:800;color:#0284c7;'>{len(ext_links)}</div>
+            <div style='font-size:11px;color:#64748b;'>External Links (0&ndash;1.5y)</div>
+          </td>
+        </tr>
+      </table>
+
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
+        <strong>Naukri Resume Re-Upload &amp; Freshness:</strong> {html.escape(naukri_refresh)}
+      </div>
+
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
+        <h3 style='margin:0 0 8px;font-size:15px;'>1. Naukri Direct Jobs Applied ({len(naukri_applied)})</h3>
+        <table style='width:100%;border-collapse:collapse;'>{_rows(naukri_rows)}</table>
+      </div>
+
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
+        <h3 style='margin:0 0 8px;font-size:15px;'>2. Hiring Managers Reached Out ({len(hm_emailed)})</h3>
+        <table style='width:100%;border-collapse:collapse;'>{_rows(hm_rows)}</table>
+      </div>
+
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;'>
+        <h3 style='margin:0 0 8px;font-size:15px;'>3. Strictly Matched External Sites to Apply ({len(ext_links)})</h3>
+        <table style='width:100%;border-collapse:collapse;'>{_rows(ext_rows)}</table>
+      </div>
+
+      {warn_html}
+    </div>
+    """
+
+    plain = (
+        f"Daily Job Autopilot Report ({slot}) — {now_ist} IST\n"
+        f"Naukri Refresh: {naukri_refresh}\n"
+        f"Naukri Applied: {len(naukri_applied)}\n"
+        f"Hiring Managers Emailed: {len(hm_emailed)}\n"
+        f"External Links (0-1.5 yrs Data Engineer): {len(ext_links)}\n\n"
+        + "External Links:\n"
+        + "\n".join(f"- {e['title']} @ {e['company']} ({e['exp']}): {e['url']}" for e in ext_links)
+    )
+    return html_out, plain
+
+
+async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[str, Any]:
+    init_db()
+    _ensure_autopilot_tables()
+    env = _load_env_local()
+    resume_pdf = _find_resume_pdf()
+    warnings: list[str] = []
+    naukri_applied: list[dict[str, str]] = []
+    hm_emailed: list[dict[str, str]] = []
+    external_links: list[dict[str, str]] = []
+    naukri_refresh_msg = "Skipped (dry-run / browser disabled)"
+
+    if not resume_pdf:
+        warnings.append("Resume PDF not found in backend/data/tmp_resumes/ — outreach emails will send without attachment.")
+
+    # ------------------------------------------------------------------
+    # 1. Cloud Job Discovery Scan (12+ live API/ATS sources — always works!)
+    # ------------------------------------------------------------------
+    print("[Autopilot] Running Cloud Job Discovery scan (24h, Data Engineer, 0-1.5 yrs)...")
+    cloud = _run_cloud_job_discovery()
+    if cloud.get("error"):
+        warnings.append(f"Cloud Job Discovery error: {cloud['error']}")
+    cloud_results = cloud.get("results") or []
+    print(f"[Autopilot] Cloud scan returned {len(cloud_results)} candidate jobs.")
+
+    candidate_hm_emails: list[dict[str, str]] = []
+    for j in cloud_results:
+        if not j.get("is_matched", True):
+            continue
+        title = str(j.get("title") or "")
+        company = str(j.get("company") or "Unknown")
+        exp_txt = str(j.get("experience_required") or "")
+        snippet = str(j.get("snippet") or "")
+        ok, exp_label = _is_strictly_relevant(title, exp_txt, snippet)
+        if not ok:
+            continue
+        apply_url = str(j.get("apply_url") or "")
+        if apply_url and not _already_reported_external(apply_url):
+            external_links.append({
+                "title": title,
+                "company": company,
+                "exp": exp_label,
+                "source": str(j.get("source_label") or j.get("source") or "Cloud"),
+                "url": apply_url,
+            })
+        for em in (j.get("emails") or []):
+            if not _is_bad_email(em) and not _already_emailed(em):
+                candidate_hm_emails.append({
+                    "email": em.strip().lower(),
+                    "company": company,
+                    "role": title,
+                    "exp": exp_label,
+                    "source": str(j.get("source_label") or "Job Discovery"),
+                    "url": apply_url,
+                })
+
+    # ------------------------------------------------------------------
+    # 2. Naukri Resume Re-upload + Direct Auto-Apply (0–1 yrs, >=10 LPA or unlisted)
+    # ------------------------------------------------------------------
+    if not skip_browser:
+        naukri_mgr = NaukriBrowserManager()
+        try:
+            print("[Autopilot] Refreshing Naukri profile & re-uploading resume...")
+            if dry_run:
+                naukri_refresh_msg = f"Dry-run: would re-upload {resume_pdf.name if resume_pdf else 'resume'} & refresh headline."
+            else:
+                ref = await refresh_naukri_profile(
+                    manager=naukri_mgr,
+                    resume_path=str(resume_pdf) if resume_pdf else None,
+                    toggle_headline_period=True,
+                )
+                naukri_refresh_msg = ref.get("message") or ("Refreshed" if ref.get("ok") else "Could not refresh")
+                if not ref.get("ok"):
+                    warnings.append(f"Naukri refresh: {naukri_refresh_msg}")
+
+            if not dry_run:
+                print("[Autopilot] Scraping & auto-applying on Naukri (Data Engineer, 0-1 yrs, >=10 LPA or unlisted)...")
+                nreq = NaukriSearchRequest(
+                    role=TARGET_ROLE,
+                    location="India",
+                    min_experience=0,
+                    max_experience=1,
+                    freshness_days=1,
+                    strict_title_match=True,
+                    exp_filter_mode="exclude-over",
+                    min_salary_lpa=10.0,
+                    include_unspecified_salary=True,
+                    direct_apply_only=False,
+                    mode="auto_direct",
+                    max_jobs_to_scrape=60,
+                    max_pages=4,
+                    max_apply=MAX_NAUKRI_APPLY_PER_RUN,
+                    min_delay=4.0,
+                    max_delay=8.0,
+                    use_ai_for_unknown=True,
+                )
+                stop_ev = asyncio.Event()
+                resume_ev = asyncio.Event()
+
+                async def _n_log(lvl: str, msg: str) -> None:
+                    print(f"[Naukri:{lvl}] {msg}")
+                    if lvl == "warn" and ("login" in msg.lower() or "captcha" in msg.lower() or "otp" in msg.lower()):
+                        warnings.append(f"Naukri: {msg}")
+                        stop_ev.set()
+
+                async def _n_job(item: Any) -> None:
+                    if item.status in ("applied", "ready_review", "external_saved", "failed"):
+                        upsert_naukri_application(item)
+                    if item.status == "applied":
+                        naukri_applied.append({
+                            "title": item.title,
+                            "company": item.company,
+                            "exp": item.experience_text,
+                            "url": item.jd_url,
+                        })
+                    elif item.status == "external_saved" and item.external_url:
+                        if not _already_reported_external(item.external_url):
+                            external_links.append({
+                                "title": item.title,
+                                "company": item.company,
+                                "exp": item.experience_text or "0-1 yrs",
+                                "source": "Naukri External",
+                                "url": item.external_url,
+                            })
+
+                async def _noop(*_args: Any) -> None:
+                    return None
+
+                await run_naukri_scrape_and_apply(
+                    manager=naukri_mgr,
+                    req=nreq,
+                    already_applied_ids=list_applied_naukri_job_ids(),
+                    stop_event=stop_ev,
+                    resume_event=resume_ev,
+                    on_log=_n_log,
+                    on_job=_n_job,
+                    on_screenshot=_noop,
+                    on_status=_noop,
+                )
+        except Exception as exc:
+            warnings.append(f"Naukri step error: {exc}")
+        finally:
+            await naukri_mgr.shutdown()
+
+        # ------------------------------------------------------------------
+        # 3. LinkedIn Hiring Posts Scraper (Past 24h, Data Engineer)
+        # ------------------------------------------------------------------
+        li_mgr = BrowserManager()
+        try:
+            print("[Autopilot] Scanning LinkedIn hiring posts (past 24h, Data Engineer)...")
+            stop_ev = asyncio.Event()
+            resume_ev = asyncio.Event()
+
+            async def _li_log(lvl: str, msg: str) -> None:
+                print(f"[LinkedIn:{lvl}] {msg}")
+                if lvl == "warn" and ("login" in msg.lower() or "checkpoint" in msg.lower()):
+                    warnings.append(f"LinkedIn: {msg}")
+                    stop_ev.set()
+
+            async def _li_progress(*_args: Any) -> None:
+                return None
+
+            async def _li_post(post: Any) -> None:
+                if not getattr(post, "is_hiring", True):
+                    return
+                p_role = str(getattr(post, "role_title", "") or "")
+                p_exp = str(getattr(post, "experience", "") or "")
+                p_text = str(getattr(post, "post_text", "") or "")
+                p_url = str(getattr(post, "post_url", "") or getattr(post, "apply_link", "") or "")
+                ok, exp_label = _is_strictly_relevant(p_role, p_exp, p_text)
+                if not ok:
+                    return
+                emails = list(getattr(post, "emails", []) or [])
+                if getattr(post, "email", None):
+                    emails.append(post.email)
+                for em in dict.fromkeys(e.strip().lower() for e in emails if e):
+                    if not _is_bad_email(em) and not _already_emailed(em):
+                        candidate_hm_emails.append({
+                            "email": em,
+                            "company": str(getattr(post, "author_name", "") or "Hiring Team"),
+                            "role": p_role or "Data Engineer",
+                            "exp": exp_label,
+                            "source": "LinkedIn Hiring Post",
+                            "url": p_url,
+                        })
+                apply_lnk = str(getattr(post, "apply_link", "") or "").strip()
+                if apply_lnk and not _already_reported_external(apply_lnk):
+                    external_links.append({
+                        "title": p_role or "Data Engineer",
+                        "company": str(getattr(post, "author_name", "") or "LinkedIn Post"),
+                        "exp": exp_label,
+                        "source": "LinkedIn Post",
+                        "url": apply_lnk,
+                    })
+
+            await run_linkedin_post_scrape(
+                browser_manager=li_mgr,
+                query="Data Engineer hiring",
+                max_posts=30,
+                date_posted="past-24h",
+                sort_by="date_posted",
+                include_hiring_keyword=True,
+                only_hiring=True,
+                min_delay=3.0,
+                max_delay=5.5,
+                stop_event=stop_ev,
+                resume_event=resume_ev,
+                on_log=_li_log,
+                on_progress=_li_progress,
+                on_post_result=_li_post,
+            )
+        except Exception as exc:
+            warnings.append(f"LinkedIn post scan error: {exc}")
+        finally:
+            await li_mgr.shutdown()
+
+    # ------------------------------------------------------------------
+    # 4. Email Relevant Hiring Managers (deduped + capped)
+    # ------------------------------------------------------------------
+    seen_batch: set[str] = set()
+    for hm in candidate_hm_emails:
+        if len(hm_emailed) >= MAX_HIRING_EMAILS_PER_RUN:
+            break
+        em = hm["email"]
+        if em in seen_batch:
+            continue
+        seen_batch.add(em)
+        subject, plain, body_html = _compose_hiring_manager_email(hm["role"], hm["company"])
+        if dry_run:
+            hm_emailed.append({**hm, "status": "dry-run"})
+            continue
+        ok, status_msg = _send_gmail_smtp(
+            env=env,
+            to_email=em,
+            subject=subject,
+            html_body=body_html,
+            plain_body=plain,
+            attachment_path=resume_pdf,
+        )
+        if ok:
+            _mark_emailed(em, hm["company"], hm["role"], hm["source"], hm["url"])
+            hm_emailed.append({**hm, "status": "emailed"})
+        else:
+            hm_emailed.append({**hm, "status": f"not sent: {status_msg[:60]}"})
+            if "GMAIL_APP_PASSWORD" in status_msg and not any("GMAIL_APP_PASSWORD" in w for w in warnings):
+                warnings.append("Add GMAIL_APP_PASSWORD to .env.local to enable unattended email sending.")
+
+    # Mark reported external links (deduped across future runs)
+    dedup_ext: list[dict[str, str]] = []
+    seen_ext: set[str] = set()
+    for e in external_links:
+        u = e["url"].strip()
+        if not u or u in seen_ext:
+            continue
+        seen_ext.add(u)
+        dedup_ext.append(e)
+        if not dry_run:
+            _mark_reported_external(u, e["company"], e["title"], e["exp"], e["source"])
+
+    # ------------------------------------------------------------------
+    # 5. Build, Save & Email Complete Run Report to Padavala Sai
+    # ------------------------------------------------------------------
+    now_ist = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    report = {
+        "slot": slot,
+        "finished_at_ist": now_ist,
+        "naukri_refresh": naukri_refresh_msg,
+        "naukri_applied": naukri_applied,
+        "hiring_managers_emailed": hm_emailed,
+        "external_links": dedup_ext[:40],
+        "warnings": warnings,
+    }
+    html_report, plain_report = _build_report_html(report)
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    report_file = REPORTS_DIR / f"autopilot_{datetime.now().strftime('%Y%m%d_%H%M')}_{slot}.html"
+    report_file.write_text(html_report, encoding="utf-8")
+
+    subject = (
+        f"[Job Autopilot {slot}] {len(naukri_applied)} Naukri Applied | "
+        f"{len(hm_emailed)} HMs | {len(dedup_ext)} External Links — {now_ist}"
+    )
+    if not dry_run:
+        ok, msg = _send_gmail_smtp(
+            env=env,
+            to_email=USER_EMAIL,
+            subject=subject,
+            html_body=html_report,
+            plain_body=plain_report,
+        )
+        print(f"[Autopilot] Report email to {USER_EMAIL}: ok={ok} ({msg})")
+    else:
+        print(f"[Autopilot] Dry-run complete. Report saved: {report_file}")
+
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        conn.execute(
+            """
+            INSERT INTO autopilot_runs (run_id, started_at, finished_at, slot, dry_run, summary_json, report_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                datetime.now().strftime("%Y%m%d%H%M%S"),
+                utc_now_iso(),
+                utc_now_iso(),
+                slot,
+                1 if dry_run else 0,
+                json.dumps(report, ensure_ascii=False),
+                str(report_file),
+            ),
+        )
+        conn.commit()
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Daily Data Engineer Job Autopilot")
+    parser.add_argument("--slot", default="manual", help="morning-0800 | afternoon-1400 | evening-1700 | manual")
+    parser.add_argument("--dry-run", action="store_true", help="Do not apply or send emails; save preview report")
+    parser.add_argument("--skip-browser", action="store_true", help="Skip Playwright steps (cloud discovery only)")
+    args = parser.parse_args()
+    asyncio.run(_run_autopilot(args.slot, args.dry_run, args.skip_browser))
+
+
+if __name__ == "__main__":
+    main()
