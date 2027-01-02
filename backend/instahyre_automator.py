@@ -241,26 +241,30 @@ async def _find_recruiter_linkedin_on_linkedin(recruiters: list[dict[str, str]])
             key = f"{name.lower()}|{comp.lower()}"
             if key in resolved:
                 continue
-            q = f"{name} {comp}".strip()
+            q_variants = [f"{name} {comp}".strip(), f"{name} talent acquisition".strip(), name]
             try:
-                await page.goto(
-                    f"https://www.linkedin.com/search/results/people/?keywords={urllib.parse.quote(q)}",
-                    wait_until="domcontentloaded",
-                    timeout=25000,
-                )
-                await asyncio.sleep(random.uniform(2.0, 3.2))
-                cur = (page.url or "").lower()
-                if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
-                    break
-                href = await page.evaluate(
-                    """() => {
-                        const a = document.querySelector('main a[href*="/in/"]');
-                        return a ? (a.getAttribute('href') || '').split('?')[0] : '';
-                    }"""
-                )
-                if href and "/in/" in href:
-                    full = href if href.startswith("http") else f"https://www.linkedin.com{href}"
-                    resolved[key] = full.rstrip("/")
+                for q in dict.fromkeys(q_variants):
+                    if not q:
+                        continue
+                    await page.goto(
+                        f"https://www.linkedin.com/search/results/people/?keywords={urllib.parse.quote(q)}",
+                        wait_until="domcontentloaded",
+                        timeout=25000,
+                    )
+                    await asyncio.sleep(random.uniform(2.0, 3.0))
+                    cur = (page.url or "").lower()
+                    if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
+                        break
+                    href = await page.evaluate(
+                        """() => {
+                            const a = document.querySelector('main a[href*="/in/"]');
+                            return a ? (a.getAttribute('href') || '').split('?')[0] : '';
+                        }"""
+                    )
+                    if href and "/in/" in href:
+                        full = href if href.startswith("http") else f"https://www.linkedin.com{href}"
+                        resolved[key] = full.rstrip("/")
+                        break
             except Exception:
                 continue
     finally:
@@ -276,8 +280,10 @@ async def run_instahyre_scrape_and_apply(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """
-    Opens Instahyre Opportunities, filters strictly for Data Engineer (0–1.5 yrs, >=10 LPA or unlisted),
-    1-click applies, extracts recruiter details, and resolves recruiter LinkedIn profile URLs.
+    Uses Instahyre's authenticated job_search + employer_public_jobs APIs to find genuine
+    Data Engineer roles (0–1 yrs, >=10 LPA or unlisted), prioritizes small/startup orgs
+    and direct 1-click Instahyre Apply jobs, extracts ALL recruiter details, and resolves
+    every recruiter's LinkedIn profile URL (no cap of 10!).
     """
     _ensure_instahyre_table()
     applied_keys = _load_applied_keys()
@@ -289,199 +295,264 @@ async def run_instahyre_scrape_and_apply(
 
     try:
         page = await mgr.get_page()
-        print("[Instahyre] Opening matched opportunities page...")
-        await page.goto(INSTAHYRE_OPPS_URL, wait_until="domcontentloaded", timeout=35000)
-        await asyncio.sleep(3.0)
+        print("[Instahyre] Opening opportunities session...")
+        await page.goto(INSTAHYRE_OPPS_URL, wait_until="networkidle", timeout=35000)
+        await asyncio.sleep(2.0)
 
         if not await mgr.check_logged_in(page):
             warnings.append("Instahyre login required — open Instahyre Login once to enable auto-apply & recruiter extraction.")
             return {"applied": [], "matched": [], "recruiters": [], "warnings": warnings}
 
-        # Scroll opportunities to load more cards
-        for _ in range(4):
-            with suppress(Exception):
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            await asyncio.sleep(1.2)
-
-        cards = await page.evaluate(
-            """() => {
+        # Fetch genuine 0-yr & 1-yr Data Engineer jobs via Instahyre's authenticated API
+        q_skill = urllib.parse.quote(role)
+        raw_jobs = await page.evaluate(
+            """async (qSkill) => {
+                const endpoints = [
+                    `/api/v1/candidate_opportunities/job_search?company_size=0&job_type=0&skills=${qSkill}&job_functions=17&years=0&status=0&limit=60&offset=0`,
+                    `/api/v1/candidate_opportunities/job_search?company_size=0&job_type=0&skills=${qSkill}&job_functions=17&years=1&status=0&limit=60&offset=0`,
+                    `/api/v1/candidate_opportunities/job_search?company_size=0&job_type=0&skills=${qSkill}&job_functions=17&years=1&status=0&limit=60&offset=60`,
+                    `/api/v1/candidate_opportunities/job_search?company_size=0&job_type=0&skills=${qSkill}&job_functions=17&years=1&status=0&limit=60&offset=120`,
+                ];
+                const seen = new Set();
                 const out = [];
-                const els = document.querySelectorAll('.employer-block, [ng-repeat*="opportunity"], div.opportunity-card, div[class*="employer-row"]');
-                els.forEach((el, idx) => {
-                    const txt = (el.innerText || '').trim();
-                    if (txt.length < 30) return;
-                    const titleEl = el.querySelector('.company-name, h4, h3, .employer-job-name, [class*="job-name"]');
-                    const linkEl = el.querySelector('a[href*="/job-"], a[href*="/opportunity"]');
-                    const lines = txt.split('\\n').map(s => s.trim()).filter(Boolean);
-                    el.setAttribute('data-ih-idx', String(idx));
-                    const recEl = el.querySelector('.recruiter-name, [class*="recruiter"]');
-                    const liLink = el.querySelector('a[href*="linkedin.com/in/"]');
-                    out.push({
-                        idx,
-                        rawText: txt.slice(0, 1800),
-                        header: (titleEl?.innerText || lines[0] || '').trim(),
-                        company: lines[0] || '',
-                        jobUrl: linkEl ? (linkEl.href || '') : '',
-                        recruiterText: (recEl?.innerText || '').trim(),
-                        recruiterLinkedin: liLink ? (liLink.getAttribute('href') || '').split('?')[0] : '',
-                        lines: lines.slice(0, 10),
-                    });
-                });
+                for (const u of endpoints) {
+                    try {
+                        const r = await fetch(u, { credentials: 'include' });
+                        if (!r.ok) continue;
+                        const d = await r.json();
+                        for (const o of (d?.objects || [])) {
+                            if (!o || !o.id || seen.has(o.id)) continue;
+                            seen.add(o.id);
+                            out.push({
+                                id: o.id,
+                                title: o.title || '',
+                                company: o.employer?.company_name || '',
+                                employee_count: Number(o.employer?.employee_count || 999999),
+                                locations: o.locations || '',
+                                public_url: o.public_url || '',
+                                is_sourced: Boolean(o.is_sourced),
+                                is_active: o.is_active !== false,
+                                interview_status: Number(o.interview_status || 0),
+                            });
+                        }
+                    } catch (_) {}
+                }
                 return out;
-            }"""
+            }""",
+            q_skill,
         )
-        print(f"[Instahyre] Found {len(cards)} opportunity card(s) on your matched feed.")
+        print(f"[Instahyre] API returned {len(raw_jobs)} unique Data Engineer (0–1 yr, DWH/ETL) jobs.")
 
-        for c in cards:
-            if len(applied) >= max_apply:
-                break
-            raw_text = str(c.get("rawText") or "")
-            lines = c.get("lines") or []
-            title_line = str(c.get("header") or "")
-            comp = str(c.get("company") or "")
-            # Split "Company - Role" format common on Instahyre
-            if " - " in title_line:
-                parts = [p.strip() for p in title_line.split(" - ", 1)]
-                comp, title = parts[0], parts[1]
-            else:
-                title = next((ln for ln in lines if "engineer" in ln.lower() or "developer" in ln.lower() or "analyst" in ln.lower()), title_line)
+        # Prioritize direct 1-click Instahyre jobs first, then smaller/startup orgs (higher reply rate!)
+        raw_jobs.sort(key=lambda x: (1 if x.get("is_sourced") else 0, int(x.get("employee_count") or 999999)))
 
+        # Fetch full details + recruiter metadata for candidates
+        checked = 0
+        candidates: list[dict[str, Any]] = []
+        for j in raw_jobs:
+            if not j.get("is_active") or j.get("interview_status", 0) != 0:
+                continue
+            title = str(j.get("title") or "").strip()
+            comp = str(j.get("company") or "").strip()
             if not title_matches_query(title, role):
                 continue
-
-            # Click "View" / card to inspect full JD & recruiter block when available
-            idx = c["idx"]
-            job_url = str(c.get("jobUrl") or "")
-            rec_name = ""
-            rec_title = ""
-            rec_li = str(c.get("recruiterLinkedin") or "")
-            full_desc = raw_text
-            exp_text = ""
-            sal_text = ""
-
-            card_loc = page.locator(f'[data-ih-idx="{idx}"]').first
-            with suppress(Exception):
-                view_btn = card_loc.locator('button:has-text("View"), a:has-text("View"), .view-job-btn').first
-                if await view_btn.is_visible(timeout=800):
-                    await view_btn.click(timeout=4000)
-                    await asyncio.sleep(1.8)
-                    modal_info = await page.evaluate(
-                        """() => {
-                            const modal = document.querySelector('.modal.in, .modal.show, .job-details-modal, .opportunity-detail, [role="dialog"]');
-                            if (!modal) return null;
-                            const txt = (modal.innerText || '').trim();
-                            const rec = modal.querySelector('.recruiter-info, [class*="recruiter"], [class*="posted-by"]');
-                            const li = modal.querySelector('a[href*="linkedin.com/in/"]');
-                            return {
-                                text: txt.slice(0, 4500),
-                                recText: (rec?.innerText || '').trim(),
-                                recLinkedin: li ? (li.getAttribute('href') || '').split('?')[0] : '',
-                                url: window.location.href,
-                            };
-                        }"""
-                    )
-                    if modal_info:
-                        full_desc = modal_info["text"] or raw_text
-                        rec_li = modal_info.get("recLinkedin") or rec_li
-                        rec_block = modal_info.get("recText") or ""
-                        if rec_block:
-                            r_lines = [ln.strip() for ln in rec_block.splitlines() if ln.strip() and "posted by" not in ln.lower() and "active" not in ln.lower()]
-                            if r_lines:
-                                rec_name = r_lines[0][:80]
-                                rec_title = r_lines[1][:100] if len(r_lines) > 1 else "Recruiter"
-
-            if not rec_name and c.get("recruiterText"):
-                r_lines = [ln.strip() for ln in str(c["recruiterText"]).splitlines() if ln.strip()]
-                if r_lines:
-                    rec_name = r_lines[0][:80]
-                    rec_title = r_lines[1][:100] if len(r_lines) > 1 else "Recruiter"
-
-            # Extract experience & salary strictly
-            exp_info = parse_job_experience(full_desc)
-            exp_text = exp_info.get("text") or ""
-            hard_drop, hard_reason = _hard_reject_exp(full_desc)
-            if hard_drop:
-                print(f"  [Instahyre DROP exp] {title} @ {comp} — {hard_reason}")
-                with suppress(Exception):
-                    await page.keyboard.press("Escape")
+            # Skip clearly senior/lead/manager/architect titles
+            if re.search(r"\b(senior|sr\.?|lead|staff|principal|architect|manager|director|head|ii|iii|iv|3|4|5)\b", title, re.I):
+                continue
+            job_key = f"ih-{j['id']}"
+            if job_key in applied_keys:
                 continue
 
-            sal_m = re.search(r"((?:₹|rs\.?|inr)?\s*\d+(?:\.\d+)?\s*(?:-|to|–)\s*\d+(?:\.\d+)?\s*(?:lpa|lacs?|lakhs?))", full_desc, re.I)
+            checked += 1
+            if checked > 120:
+                break
+            detail = await page.evaluate(
+                """async (jid) => {
+                    try {
+                        const r = await fetch(`/api/v1/employer_public_jobs/${jid}`, { credentials: 'include' });
+                        if (!r.ok) return null;
+                        return await r.json();
+                    } catch (_) { return null; }
+                }""",
+                j["id"],
+            )
+            if not detail or not detail.get("is_active", True) or detail.get("is_internship"):
+                continue
+
+            w_min = detail.get("workex_min")
+            w_max = detail.get("workex_max")
+            if w_min is not None and float(w_min) > 1.5:
+                continue
+            exp_text = (
+                f"{w_min}-{w_max} yrs" if w_min is not None and w_max is not None
+                else (f"{w_min}+ yrs" if w_min is not None else "Unspecified (0–1.5 yrs ok)")
+            )
+            raw_desc = str(detail.get("description") or "")
+            plain_desc = re.sub(r"<[^>]+>", " ", raw_desc)
+            plain_desc = re.sub(r"\s+", " ", plain_desc).strip()
+
+            # Check salary if mentioned in JD
+            sal_text = "Not disclosed"
+            sal_m = re.search(r"((?:₹|rs\.?|inr)?\s*\d+(?:\.\d+)?\s*(?:-|to|–)\s*\d+(?:\.\d+)?\s*(?:lpa|lacs?|lakhs?))", plain_desc, re.I)
             if sal_m:
                 sal_text = sal_m.group(1).strip()
                 sal_ok, sal_reason = _evaluate_naukri_salary(sal_text, min_salary_lpa, True)
                 if not sal_ok:
                     print(f"  [Instahyre DROP sal] {title} @ {comp} — {sal_reason}")
-                    with suppress(Exception):
-                        await page.keyboard.press("Escape")
                     continue
 
-            job_key = re.sub(r"[^a-z0-9]+", "-", f"{comp}-{title}".lower()).strip("-")[:90]
-            if not job_key or job_key in applied_keys:
-                with suppress(Exception):
-                    await page.keyboard.press("Escape")
+            # Reject if JD explicitly demands 3+/4+/5+ years minimum
+            hard_m = re.search(r"(?:minimum|at\s+least|min\.?|requires?)\s+(?:of\s+)?([3-9]|1\d)\s*\+?\s*(?:years?|yrs?)\b", plain_desc, re.I)
+            if hard_m:
+                print(f"  [Instahyre DROP exp] {title} @ {comp} — JD requires {hard_m.group(0)}")
                 continue
 
-            if rec_name or rec_li:
-                recruiters.append({
-                    "name": rec_name or f"{comp} Recruiter",
-                    "company": comp,
-                    "title": rec_title or "Recruiter / Hiring Team",
-                    "linkedin_url": rec_li,
-                })
+            rec_name = str(detail.get("recruiter_name") or "").strip()
+            rec_title = str(detail.get("recruiter_designation") or "").strip()
+            rec_comp = str(detail.get("recruiter_company_name") or comp).strip()
+            rec_profile = str(detail.get("recruiter_profile_url") or "").strip()
+            rec_li = rec_profile if "linkedin.com/in/" in rec_profile.lower() else ""
 
-            status = "discovered"
-            if not dry_run:
-                # 1-click Apply inside modal or card!
-                applied_ok = False
-                for scope in (
-                    page.locator('.modal.in button:has-text("Apply"), .modal.show button:has-text("Apply"), [role="dialog"] button:has-text("Apply")').first,
-                    card_loc.locator('button:has-text("Apply")').first,
-                ):
-                    try:
-                        if await scope.is_visible(timeout=1000):
-                            btn_t = (await scope.inner_text(timeout=500)).strip().lower()
-                            if "applied" in btn_t:
-                                applied_ok = True
-                                break
-                            await scope.click(timeout=5000)
-                            await asyncio.sleep(random.uniform(2.0, 3.5))
-                            applied_ok = True
-                            break
-                    except Exception:
-                        continue
-                status = "applied" if applied_ok else "matched"
-
-            item = {
+            candidates.append({
+                "id": j["id"],
                 "job_key": job_key,
                 "title": title,
-                "company": comp,
-                "experience_text": exp_text or "Unspecified (0–1.5 yrs ok)",
-                "salary_text": sal_text or "Not disclosed",
-                "job_url": job_url or INSTAHYRE_OPPS_URL,
+                "company": str(detail.get("hiring_company_name") or comp).strip(),
+                "locations": str(j.get("locations") or ""),
+                "employee_count": int(j.get("employee_count") or 999999),
+                "experience_text": exp_text,
+                "salary_text": sal_text,
+                "job_url": str(j.get("public_url") or f"https://www.instahyre.com/job-{j['id']}/"),
+                "opp_url": str(detail.get("opportunity_url") or ""),
+                "is_sourced": bool(detail.get("is_sourced", j.get("is_sourced"))),
                 "recruiter_name": rec_name,
-                "recruiter_title": rec_title,
+                "recruiter_title": rec_title or "Recruiter / Talent Acquisition",
+                "recruiter_company": rec_comp,
                 "recruiter_linkedin": rec_li,
+            })
+
+        direct_cnt = sum(1 for c in candidates if not c["is_sourced"])
+        print(f"[Instahyre] Strictly matched {len(candidates)} Data Engineer (0–1.5 yrs) jobs ({direct_cnt} direct 1-click, {len(candidates) - direct_cnt} company-site).")
+
+        # Always collect ALL recruiters from matched jobs (no cap of 10!)
+        for c in candidates:
+            if c["recruiter_name"] or c["recruiter_linkedin"]:
+                recruiters.append({
+                    "name": c["recruiter_name"] or f"{c['company']} Recruiter",
+                    "company": c["recruiter_company"] or c["company"],
+                    "title": c["recruiter_title"],
+                    "linkedin_url": c["recruiter_linkedin"],
+                    "job_title": c["title"],
+                    "job_url": c["job_url"],
+                })
+
+        # Apply to direct Instahyre jobs first (up to max_apply); save sourced ones as matched links
+        for c in candidates:
+            status = "matched"
+            if not c["is_sourced"] and len(applied) < max_apply and not dry_run:
+                target_url = c["job_url"]
+                try:
+                    await page.goto(target_url, wait_until="networkidle", timeout=30000)
+                    await asyncio.sleep(random.uniform(2.0, 3.0))
+                    # Look for direct Apply button (NEVER click .sourced-careers-apply external redirect!)
+                    apply_btn = page.locator(
+                        'button.btn-filled:not(.sourced-careers-apply):has-text("Apply"), '
+                        'button:not(.sourced-careers-apply):has-text("Apply now"), '
+                        'button.btn-apply, '
+                        'a.btn-apply'
+                    ).first
+                    if await apply_btn.is_visible(timeout=3000):
+                        txt_before = (await apply_btn.inner_text(timeout=500)).strip().lower()
+                        if "applied" in txt_before:
+                            status = "applied"
+                        else:
+                            # Scroll to viewport center so sticky nav/overlays never intercept click
+                            with suppress(Exception):
+                                await apply_btn.evaluate("el => el.scrollIntoView({block: 'center', behavior: 'instant'})")
+                            await asyncio.sleep(0.5)
+                            try:
+                                await apply_btn.click(timeout=5000)
+                            except Exception:
+                                await apply_btn.evaluate("el => el.click()")
+                            await asyncio.sleep(random.uniform(2.4, 3.6))
+                            # Confirm secondary modal if Instahyre asks for confirmation
+                            confirm_btn = page.locator('.modal.in button:not(.sourced-careers-apply):has-text("Apply"), .modal.show button:not(.sourced-careers-apply):has-text("Apply"), .application-modal button:not(.sourced-careers-apply):has-text("Apply")').first
+                            with suppress(Exception):
+                                if await confirm_btn.is_visible(timeout=1800):
+                                    await confirm_btn.evaluate("el => el.scrollIntoView({block: 'center', behavior: 'instant'})")
+                                    try:
+                                        await confirm_btn.click(timeout=4000)
+                                    except Exception:
+                                        await confirm_btn.evaluate("el => el.click()")
+                                    await asyncio.sleep(random.uniform(2.0, 3.0))
+                            body_low = (await page.evaluate("() => (document.body?.innerText || '').toLowerCase()"))
+                            btn_after = ""
+                            with suppress(Exception):
+                                btn_after = (await apply_btn.inner_text(timeout=600)).strip().lower()
+                            # Also check public/search job applied state
+                            st_check = await page.evaluate(
+                                """async (jid) => {
+                                    try {
+                                        const r = await fetch(`/api/v1/candidate_opportunities/job_search/${jid}`, { credentials: 'include' });
+                                        if (!r.ok) return 0;
+                                        const d = await r.json();
+                                        return Number(d?.interview_status || 0);
+                                    } catch (_) { return 0; }
+                                }""",
+                                c["id"],
+                            )
+                            confirmed = (
+                                st_check != 0
+                                or "applied" in btn_after
+                                or any(k in body_low for k in (
+                                    "applied to this job",
+                                    "application sent",
+                                    "successfully applied",
+                                    "you have applied",
+                                    "already applied",
+                                    "shared your profile",
+                                    "we've sent your application",
+                                    "application submitted",
+                                    "applied on",
+                                ))
+                            )
+                            status = "applied" if confirmed else "matched"
+                            if not confirmed:
+                                print(f"  [Instahyre UNCONFIRMED] {c['title']} @ {c['company']} — btn_after={btn_after!r}, st_check={st_check}, url={page.url}")
+                except Exception as exc:
+                    print(f"  [Instahyre APPLY ERR] {c['title']} @ {c['company']}: {exc}")
+                    status = "matched"
+
+            item = {
+                "job_key": c["job_key"],
+                "title": c["title"],
+                "company": c["company"],
+                "experience_text": c["experience_text"],
+                "salary_text": c["salary_text"],
+                "job_url": c["job_url"],
+                "recruiter_name": c["recruiter_name"],
+                "recruiter_title": c["recruiter_title"],
+                "recruiter_linkedin": c["recruiter_linkedin"],
                 "status": status,
             }
             _record_instahyre_app(item)
             if status == "applied":
                 applied.append(item)
-                print(f"  [Instahyre APPLIED] {title} @ {comp} | recruiter={rec_name or 'N/A'}")
+                print(f"  [Instahyre APPLIED #{len(applied)}] {c['title']} @ {c['company']} ({c['experience_text']}) | recruiter={c['recruiter_name'] or 'N/A'}")
             else:
                 matched_links.append(item)
 
-            with suppress(Exception):
-                await page.keyboard.press("Escape")
-            await asyncio.sleep(random.uniform(2.5, 4.5))
+            if status == "applied":
+                await asyncio.sleep(random.uniform(2.0, 3.8))
     except Exception as exc:
         warnings.append(f"Instahyre error: {exc}")
     finally:
         await mgr.shutdown()
 
     # Resolve missing LinkedIn profile URLs for ALL discovered Instahyre recruiters (no cap!)
-    need_lookup = [r for r in recruiters if not r.get("linkedin_url") and r.get("name")]
+    need_lookup = [r for r in recruiters if not r.get("linkedin_url") and r.get("name") and "Recruiter" not in r.get("name", "")]
     if need_lookup and not dry_run:
+        print(f"[Instahyre] Looking up LinkedIn profiles for {len(need_lookup)} recruiter(s)...")
         lookup_map = await _find_recruiter_linkedin_on_linkedin(need_lookup)
         for r in recruiters:
             if not r.get("linkedin_url"):
@@ -515,12 +586,93 @@ async def run_instahyre_scrape_and_apply(
     }
 
 
+def _email_instahyre_report(res: dict[str, Any], role: str) -> tuple[bool, str]:
+    import html as _html
+    from daily_autopilot import USER_EMAIL, _load_env_local, _send_gmail_smtp
+
+    applied = res.get("applied") or []
+    matched = res.get("matched") or []
+    recruiters = res.get("recruiters") or []
+    warnings = res.get("warnings") or []
+
+    def _rows(items: list[str]) -> str:
+        return "".join(items) if items else "<tr><td style='padding:10px;color:#64748b;'>None this run.</td></tr>"
+
+    app_rows = [
+        f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{_html.escape(j['title'])}</strong><br/>"
+        f"<span style='color:#64748b;font-size:12px;'>{_html.escape(j.get('company',''))} &middot; {_html.escape(j.get('experience_text',''))} &middot; {_html.escape(j.get('salary_text','Not disclosed'))}"
+        + (f" &middot; Recruiter: {_html.escape(j['recruiter_name'])}" if j.get("recruiter_name") else "")
+        + f"</span></td><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;white-space:nowrap;'><a href='{_html.escape(j['job_url'])}'>Open JD</a></td></tr>"
+        for j in applied
+    ]
+    mat_rows = [
+        f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{_html.escape(j['title'])}</strong><br/>"
+        f"<span style='color:#64748b;font-size:12px;'>{_html.escape(j.get('company',''))} &middot; {_html.escape(j.get('experience_text',''))} &middot; {_html.escape(j.get('salary_text','Not disclosed'))}"
+        + (f" &middot; Recruiter: {_html.escape(j['recruiter_name'])}" if j.get("recruiter_name") else "")
+        + f"</span></td><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;white-space:nowrap;'><a href='{_html.escape(j['job_url'])}' style='color:#4f46e5;font-weight:700;'>Apply &rarr;</a></td></tr>"
+        for j in matched
+    ]
+    rec_rows = []
+    for r in recruiters:
+        r_name = str(r.get("name") or "Recruiter")
+        r_comp = str(r.get("company") or "")
+        r_title = str(r.get("title") or "Recruiter / Talent Acquisition")
+        r_li = str(r.get("linkedin_url") or "").strip()
+        if r_li:
+            lnk = f"<a href='{_html.escape(r_li)}' style='color:#0284c7;font-weight:700;'>Open LinkedIn &rarr;</a>"
+        else:
+            q = urllib.parse.quote(f"{r_name} {r_comp}".strip())
+            lnk = f"<a href='https://www.linkedin.com/search/results/people/?keywords={q}' style='color:#4f46e5;font-weight:700;'>Search LinkedIn &rarr;</a>"
+        rec_rows.append(
+            f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{_html.escape(r_name)}</strong>"
+            + (f" <span style='color:#64748b;font-size:12px;'>({_html.escape(r_comp)})</span>" if r_comp else "")
+            + f"<br/><span style='color:#64748b;font-size:12px;'>{_html.escape(r_title)}</span></td>"
+            f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;white-space:nowrap;'>{lnk}</td></tr>"
+        )
+
+    warn_html = ""
+    if warnings:
+        warn_html = "<div style='background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:10px 14px;margin-top:12px;color:#92400e;'><ul>" + "".join(f"<li>{_html.escape(w)}</li>" for w in warnings) + "</ul></div>"
+
+    html_out = f"""
+    <div style='font-family:Inter,Arial,sans-serif;max-width:740px;margin:0 auto;color:#0f172a;background:#f8fafc;padding:20px;border-radius:14px;'>
+      <div style='background:linear-gradient(135deg,#0f172a,#7c3aed);color:#fff;padding:20px 24px;border-radius:12px;'>
+        <div style='font-size:11px;letter-spacing:0.1em;text-transform:uppercase;opacity:0.85;'>Instahyre-Only Run</div>
+        <h2 style='margin:6px 0 4px;'>{_html.escape(role)} (0&ndash;1.5 yrs)</h2>
+        <div style='font-size:13px;opacity:0.9;'>{len(applied)} applied &middot; {len(matched)} matched links &middot; {len(recruiters)} recruiter LinkedIn profiles (no cap)</div>
+      </div>
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-top:14px;'>
+        <h3 style='margin:0 0 8px;font-size:15px;'>1. Instahyre Jobs Applied ({len(applied)})</h3>
+        <table style='width:100%;border-collapse:collapse;'>{_rows(app_rows)}</table>
+      </div>
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-top:14px;'>
+        <h3 style='margin:0 0 8px;font-size:15px;'>2. ALL Recruiter LinkedIn Profiles ({len(recruiters)})</h3>
+        <table style='width:100%;border-collapse:collapse;'>{_rows(rec_rows)}</table>
+      </div>
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-top:14px;'>
+        <h3 style='margin:0 0 8px;font-size:15px;'>3. Additional Matched Instahyre Links ({len(matched)})</h3>
+        <table style='width:100%;border-collapse:collapse;'>{_rows(mat_rows)}</table>
+      </div>
+      {warn_html}
+    </div>
+    """
+    plain = (
+        f"Instahyre-Only Report ({role})\n"
+        f"Applied: {len(applied)} | Matched: {len(matched)} | Recruiters: {len(recruiters)}\n\n"
+        + "RECRUITERS:\n" + "\n".join(f"- {r.get('name','')} ({r.get('company','')}): {r.get('linkedin_url','')}" for r in recruiters)
+        + "\n\nAPPLIED:\n" + "\n".join(f"- {j['title']} @ {j.get('company','')}: {j['job_url']}" for j in applied)
+    )
+    subject = f"[Instahyre Report] {len(applied)} Applied | {len(recruiters)} Recruiter Profiles | {len(matched)} Matched Links"
+    return _send_gmail_smtp(env=_load_env_local(), to_email=USER_EMAIL, subject=subject, html_body=html_out, plain_body=plain)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Instahyre Scraper, Auto-Apply & Recruiter LinkedIn Extractor")
     parser.add_argument("--login", action="store_true", help="Open visible Chromium to log into Instahyre once")
     parser.add_argument("--role", default="Data Engineer")
     parser.add_argument("--max-apply", type=int, default=12)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--email", action="store_true", help="Email the Instahyre-only report to padavalasai851@gmail.com")
     args = parser.parse_args()
 
     if args.login:
@@ -537,6 +689,9 @@ def main() -> None:
         return
 
     res = asyncio.run(run_instahyre_scrape_and_apply(role=args.role, max_apply=args.max_apply, dry_run=args.dry_run))
+    if args.email and not args.dry_run:
+        ok, msg = _email_instahyre_report(res, args.role)
+        print(f"[Instahyre] Report email sent: ok={ok} ({msg})")
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
