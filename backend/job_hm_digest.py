@@ -79,6 +79,161 @@ def _date_posted_bucket(hours: int) -> str:
     return "past-month"
 
 
+async def _scan_linkedin_feed_posts(
+    *,
+    mgr: BrowserManager,
+    role: str,
+    hours: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[str]]:
+    """
+    Scrolls the user's own LinkedIn Home Feed (sorted by Recent) to capture fresh
+    Data Engineer hiring posts from people they follow!
+    Returns (feed_job_candidates, feed_posters_as_managers, warnings).
+    """
+    warnings: list[str] = []
+    job_cands: list[dict[str, Any]] = []
+    posters: list[dict[str, str]] = []
+    seen_texts: set[str] = set()
+
+    role_tokens = [t for t in role.lower().split() if len(t) > 1]
+    hiring_re = re.compile(
+        r"\b(hiring|we['’]?re\s+hiring|looking\s+for|opening|openings|opportunity|"
+        r"apply\s+now|share\s+your\s+resume|send\s+(?:your\s+)?(?:resume|cv)|referral|"
+        r"dm\s+me|reach\s+out|interested\s+candidates)\b",
+        re.I,
+    )
+    email_re = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+    age_limit_h = max(2, int(hours))
+
+    def _post_within_hours(age_label: str) -> bool:
+        s = (age_label or "").strip().lower()
+        if not s:
+            return True
+        m_min = re.search(r"\b(\d+)\s*m\b", s)
+        if m_min:
+            return True
+        m_hr = re.search(r"\b(\d+)\s*h\b", s)
+        if m_hr:
+            return int(m_hr.group(1)) <= age_limit_h
+        m_d = re.search(r"\b(\d+)\s*d\b", s)
+        if m_d:
+            return int(m_d.group(1)) * 24 <= max(age_limit_h, 24)
+        m_w = re.search(r"\b(\d+)\s*w\b", s)
+        if m_w:
+            return int(m_w.group(1)) * 168 <= age_limit_h
+        return True
+
+    try:
+        ctx = await mgr.ensure_context()
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+        print("[Digest] Opening your LinkedIn Home Feed (sorted by Recent)...")
+        await page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=35000)
+        await asyncio.sleep(random.uniform(2.5, 4.0))
+
+        cur = (page.url or "").lower()
+        if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
+            warnings.append("LinkedIn login/checkpoint required to read your home feed.")
+            return job_cands, posters, warnings
+
+        # Switch feed sort from "Top" to "Recent" when available
+        with suppress(Exception):
+            sort_btn = page.locator('button:has-text("Sort by"), button:has-text("Top")').first
+            if await sort_btn.is_visible(timeout=2000):
+                await sort_btn.click(timeout=3000)
+                await asyncio.sleep(0.8)
+                recent_opt = page.locator('div[role="button"]:has-text("Recent"), li:has-text("Recent"), button:has-text("Recent")').first
+                if await recent_opt.is_visible(timeout=2000):
+                    await recent_opt.click(timeout=3000)
+                    await asyncio.sleep(2.0)
+
+        for scroll_idx in range(10):
+            # Expand "...more" inside visible posts so emails & apply links aren't hidden
+            with suppress(Exception):
+                more_btns = page.locator('button.feed-shared-inline-show-more-text__see-more-less-toggle, button:has-text("…more"), button:has-text("...more")')
+                cnt = await more_btns.count()
+                for bi in range(min(cnt, 8)):
+                    with suppress(Exception):
+                        await more_btns.nth(bi).click(timeout=400)
+
+            raw_posts = await page.evaluate(
+                """() => {
+                    const out = [];
+                    const cards = document.querySelectorAll('div.feed-shared-update-v2, div[data-urn*="activity"]');
+                    for (const c of cards) {
+                        const text = (c.innerText || '').trim();
+                        if (text.length < 40) continue;
+                        const authorLink = c.querySelector('a.update-components-actor__meta-link, a.update-components-actor__image, a[href*="/in/"]');
+                        const authorHref = (authorLink?.getAttribute('href') || '').split('?')[0];
+                        const authorNameEl = c.querySelector('.update-components-actor__name span[aria-hidden="true"], .update-components-actor__name');
+                        const authorName = (authorNameEl?.innerText || '').trim().split('\\n')[0].slice(0, 70);
+                        const ageEl = c.querySelector('.update-components-actor__sub-description span[aria-hidden="true"], .update-components-actor__sub-description');
+                        const ageText = (ageEl?.innerText || '').trim().split('•')[0].trim().slice(0, 20);
+                        const extLinks = Array.from(c.querySelectorAll('a[href^="http"]'))
+                            .map(a => a.getAttribute('href') || '')
+                            .filter(h => h && !h.includes('linkedin.com/in/') && !h.includes('linkedin.com/company/') && !h.includes('linkedin.com/hashtag/') && !h.includes('linkedin.com/feed/'));
+                        const postUrn = c.getAttribute('data-urn') || '';
+                        const postUrl = postUrn.includes('activity') ? `https://www.linkedin.com/feed/update/${postUrn}/` : '';
+                        out.push({ text: text.slice(0, 2500), authorName, authorHref, ageText, extLinks: extLinks.slice(0, 4), postUrl });
+                    }
+                    return out;
+                }"""
+            )
+
+            for p in (raw_posts or []):
+                txt = str(p.get("text") or "")
+                sig = txt[:160]
+                if sig in seen_texts:
+                    continue
+                seen_texts.add(sig)
+                if not _post_within_hours(str(p.get("ageText") or "")):
+                    continue
+                tl = txt.lower()
+                if not hiring_re.search(txt):
+                    continue
+                has_role = all(tok in tl for tok in role_tokens) or any(
+                    k in tl for k in ("data engineer", "analytics engineer", "etl developer", "databricks", "pyspark", "data platform")
+                )
+                if not has_role:
+                    continue
+
+                author_href = _normalize_in_url(str(p.get("authorHref") or ""))
+                author_name = str(p.get("authorName") or "").strip() or "LinkedIn Connection"
+                emails = [
+                    em.lower() for em in email_re.findall(txt)
+                    if not any(b in em.lower() for b in ("noreply", "example.com", "linkedin.com"))
+                ]
+                ext_links = [str(u) for u in (p.get("extLinks") or []) if u]
+                best_url = ext_links[0] if ext_links else str(p.get("postUrl") or author_href)
+                email_note = f" | Email: {', '.join(dict.fromkeys(emails)[:2])}" if emails else ""
+
+                if best_url:
+                    job_cands.append({
+                        "title": f"{role} (Feed Post by {author_name})",
+                        "company": author_name,
+                        "exp": "Check full JD via AI",
+                        "salary": "",
+                        "description": f"{txt}{email_note}",
+                        "source": "LinkedIn Feed",
+                        "url": best_url,
+                    })
+                if author_href:
+                    posters.append({
+                        "name": author_name,
+                        "headline": (txt.replace("\n", " ")[:120] + email_note),
+                        "linkedin_url": author_href,
+                        "tag": "Followed Feed Post",
+                    })
+
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            await asyncio.sleep(random.uniform(1.8, 2.8))
+
+        print(f"[Digest] LinkedIn Home Feed scan found {len(job_cands)} matching hiring post(s) from followed people.")
+    except Exception as exc:
+        warnings.append(f"LinkedIn Feed scan note: {exc}")
+
+    return job_cands, posters, warnings
+
+
 async def _find_hiring_managers_on_linkedin(
     *,
     role: str,
@@ -343,9 +498,16 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
     except Exception as exc:
         warnings.append(f"Priority portals note: {exc}")
 
-    # 4. LinkedIn Jobs (live Playwright — captures job links + hiring team!)
+    # 4. LinkedIn Home Feed (people you follow!) + LinkedIn Jobs (live Playwright!)
     li_mgr = BrowserManager()
     try:
+        feed_jobs, feed_posters, feed_warnings = await _scan_linkedin_feed_posts(
+            mgr=li_mgr, role=role, hours=hours
+        )
+        candidates.extend(feed_jobs)
+        seed_managers.extend(feed_posters)
+        warnings.extend(feed_warnings)
+
         stop_ev = asyncio.Event()
         resume_ev = asyncio.Event()
 
