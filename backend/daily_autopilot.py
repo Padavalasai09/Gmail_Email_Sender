@@ -188,7 +188,11 @@ def _is_bad_email(email: str) -> bool:
     low = email.strip().lower()
     if not re.match(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$", low):
         return True
-    bad_local = ("noreply", "no-reply", "donotreply", "example", "test", "support", "info@", "sales@", "billing", "privacy", "legal")
+    bad_local = (
+        "noreply", "no-reply", "donotreply", "example", "test", "support",
+        "info@", "sales@", "billing", "privacy", "legal",
+        "accessible", "accommodation", "disability", "security@", "abuse@",
+    )
     if any(b in low for b in bad_local):
         return True
     bad_dom = ("sentry.io", "wixpress.com", "schema.org", "example.com", "naukri.com", "linkedin.com", "indeed.com")
@@ -249,17 +253,51 @@ def _send_gmail_smtp(
 USER_LINKEDIN = "https://www.linkedin.com/in/padavala-sai-707969259/"
 
 
+_PLACEHOLDER_COMPANIES = {
+    "unknown", "unknown author", "hiring team", "linkedin post", "n/a", "na",
+    "none", "null", "tbd", "confidential", "anonymous", "not specified", "company",
+}
+
+_PLACEHOLDER_JOB_IDS = {
+    "required", "request", "recruiter", "remote", "none", "null", "unknown",
+    "apply", "hiring", "na", "tbd", "optional", "experience", "resume",
+}
+
+
+def _clean_company(company: str) -> str:
+    val = (company or "").strip()
+    if not val or val.lower() in _PLACEHOLDER_COMPANIES:
+        return ""
+    if "unknown author" in val.lower() or "@naukri.com" in val.lower():
+        return ""
+    return val
+
+
+def _clean_job_id(job_id: str) -> str:
+    val = (job_id or "").strip().strip(":#-.")
+    if not val or val.lower() in _PLACEHOLDER_JOB_IDS:
+        return ""
+    # Real job IDs contain at least one digit (prevents words like "REQUIRED" leaking in).
+    if not re.search(r"\d", val):
+        return ""
+    if len(val) < 4 or len(val) > 28:
+        return ""
+    return val
+
+
 def _extract_job_id(text: str, url: str) -> str:
     combined = f"{url} {text}"
-    m = re.search(r"(?:job[\s_-]?id|req(?:uisition)?[\s_-]?id|jk|jobid)\s*[:=#]?\s*([A-Z0-9-]{4,24})", combined, re.I)
-    if m:
-        return m.group(1)
-    m2 = re.search(r"\b((?:JR|REQ|R-|JOB)[A-Z0-9-]{4,18})\b", combined)
-    if m2:
-        return m2.group(1)
+    for m in re.finditer(r"(?:job[\s_-]?id|req(?:uisition)?[\s_-]?id|jk|jobid)\s*[:=#]\s*([A-Z0-9-]{4,24})", combined, re.I):
+        cleaned = _clean_job_id(m.group(1))
+        if cleaned:
+            return cleaned
+    for m2 in re.finditer(r"\b((?:JR|REQ|R-|JOB)[A-Z0-9-]{3,18})\b", combined):
+        cleaned = _clean_job_id(m2.group(1))
+        if cleaned:
+            return cleaned
     m3 = re.search(r"jobs?/(\d{6,14})\b", url or "")
     if m3:
-        return m3.group(1)
+        return _clean_job_id(m3.group(1))
     return ""
 
 
@@ -271,10 +309,15 @@ def _compose_hiring_manager_email(
     job_url: str = "",
     template_mode: str = "auto",  # auto | job | general
 ) -> tuple[str, str, str]:
-    co = (company or "").strip()
+    co = _clean_company(company)
     rl = (role_title or "").strip() or "Data Engineer"
-    jid = (job_id or "").strip()
+    jid = _clean_job_id(job_id)
     jurl = (job_url or "").strip()
+    if jurl and "linkedin.com/feed" in jurl.lower():
+        jurl = ""
+
+    # Clean, consistent subject line requested by user
+    subject = "Referral Request: Data Engineer Opportunities"
 
     use_job_template = (
         template_mode == "job"
@@ -282,7 +325,6 @@ def _compose_hiring_manager_email(
     )
 
     if use_job_template:
-        subject = f"Application for {rl} Opportunities" + (f" - {co}" if co else "") + (f" ({jid})" if jid else "")
         details_lines = []
         if co:
             details_lines.append(f"- Company: {co}")
@@ -328,7 +370,6 @@ def _compose_hiring_manager_email(
         return subject, plain, html_body
 
     # General Data Engineer template (matches MESSAGE_TEMPLATES["data-engineer"] verbatim)
-    subject = "Application for Data Engineer Opportunities"
     plain = (
         "Hello,\n\n"
         "I hope you are doing well.\n\n"
