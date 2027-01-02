@@ -222,10 +222,14 @@ class InstahyreBrowserManager:
                 self._playwright = None
 
 
-async def _find_recruiter_linkedin_on_linkedin(recruiters: list[dict[str, str]]) -> dict[str, str]:
+async def _find_recruiter_linkedin_on_linkedin(
+    recruiters: list[dict[str, str]],
+    max_lookups: int = 6,
+) -> dict[str, str]:
     """
     Looks up LinkedIn profile URLs ONLY for Instahyre hiring team / recruiters,
-    using strict safety limits (1 query per recruiter, 6-10s delay, 12h cooldown on checkpoint).
+    using extra-careful anti-bot limits (1 query/recruiter, 8-13s delay, capped
+    per run, immediate 12h cooldown on login/checkpoint/authwall).
     """
     if not recruiters:
         return {}
@@ -237,12 +241,13 @@ async def _find_recruiter_linkedin_on_linkedin(recruiters: list[dict[str, str]])
         print(f"[Instahyre] Skipping LinkedIn recruiter lookup: {cd}")
         return {}
 
+    batch = recruiters[:max(1, max_lookups)]
     resolved: dict[str, str] = {}
     li_mgr = BrowserManager()
     try:
         ctx = await li_mgr.ensure_context()
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-        for idx, r in enumerate(recruiters):
+        for idx, r in enumerate(batch):
             name = (r.get("name") or "").strip()
             comp = (r.get("company") or "").strip()
             if not name:
@@ -258,7 +263,7 @@ async def _find_recruiter_linkedin_on_linkedin(recruiters: list[dict[str, str]])
                     wait_until="domcontentloaded",
                     timeout=25000,
                 )
-                await asyncio.sleep(random.uniform(3.0, 4.5))
+                await asyncio.sleep(random.uniform(3.5, 5.5))
                 cur = (page.url or "").lower()
                 if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
                     trigger_linkedin_cooldown("Login/checkpoint hit during Instahyre recruiter lookup", hours=12.0)
@@ -275,11 +280,39 @@ async def _find_recruiter_linkedin_on_linkedin(recruiters: list[dict[str, str]])
                     resolved[key] = full.rstrip("/")
             except Exception:
                 continue
-            if idx < len(recruiters) - 1:
-                await asyncio.sleep(random.uniform(6.0, 10.0))
+            if idx < len(batch) - 1:
+                await asyncio.sleep(random.uniform(8.0, 13.0))
     finally:
         await li_mgr.shutdown()
     return resolved
+
+
+def _load_pending_instahyre_recruiters() -> list[dict[str, str]]:
+    """Loads saved Instahyre job applications that have a recruiter name (or applied status) still missing a LinkedIn URL."""
+    _ensure_instahyre_table()
+    rows: list[tuple[Any, ...]] = []
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        rows = conn.execute(
+            """
+            SELECT job_key, title, company, recruiter_name, recruiter_title, job_url, status
+            FROM instahyre_applications
+            WHERE recruiter_name != '' AND (recruiter_linkedin IS NULL OR recruiter_linkedin = '')
+            ORDER BY CASE WHEN status = 'applied' THEN 0 ELSE 1 END, applied_at DESC
+            """
+        ).fetchall()
+    return [
+        {
+            "job_key": str(r[0]),
+            "job_title": str(r[1]),
+            "company": str(r[2]),
+            "name": str(r[3]),
+            "title": str(r[4] or "Recruiter / Talent Acquisition"),
+            "job_url": str(r[5] or ""),
+            "status": str(r[6] or "matched"),
+            "linkedin_url": "",
+        }
+        for r in rows
+    ]
 
 
 async def run_instahyre_scrape_and_apply(
@@ -559,17 +592,29 @@ async def run_instahyre_scrape_and_apply(
     finally:
         await mgr.shutdown()
 
-    # Resolve missing LinkedIn profile URLs for ALL discovered Instahyre recruiters (no cap!)
-    need_lookup = [r for r in recruiters if not r.get("linkedin_url") and r.get("name") and "Recruiter" not in r.get("name", "")]
+    # Resolve missing LinkedIn profile URLs for current Instahyre recruiters + any saved pending DB rows
+    # (gentle anti-bot pace: max 6 lookups/run, 8-13s delay, 1 query each; unresolved still get email search link!)
+    pending_db = _load_pending_instahyre_recruiters()
+    need_lookup: list[dict[str, str]] = []
+    seen_need: set[str] = set()
+    for r in [*recruiters, *pending_db]:
+        if r.get("linkedin_url") or not r.get("name") or "Recruiter" in r.get("name", ""):
+            continue
+        k = f"{(r.get('name') or '').lower()}|{(r.get('company') or '').lower()}"
+        if k in seen_need:
+            continue
+        seen_need.add(k)
+        need_lookup.append(r)
+
     if need_lookup and not dry_run:
-        print(f"[Instahyre] Looking up LinkedIn profiles for {len(need_lookup)} recruiter(s)...")
-        lookup_map = await _find_recruiter_linkedin_on_linkedin(need_lookup)
+        print(f"[Instahyre] Carefully looking up LinkedIn profiles for up to {min(len(need_lookup), 6)}/{len(need_lookup)} pending Instahyre recruiter(s)...")
+        lookup_map = await _find_recruiter_linkedin_on_linkedin(need_lookup, max_lookups=6)
         for r in recruiters:
             if not r.get("linkedin_url"):
                 key = f"{(r.get('name') or '').lower()}|{(r.get('company') or '').lower()}"
                 if key in lookup_map:
                     r["linkedin_url"] = lookup_map[key]
-        # Persist resolved LinkedIn URLs back into SQLite & returned applied/matched items
+        # Persist resolved LinkedIn URLs back into SQLite for current AND pending DB items
         for bucket in (applied, matched_links):
             for item in bucket:
                 if not item.get("recruiter_linkedin") and item.get("recruiter_name"):
@@ -577,6 +622,17 @@ async def run_instahyre_scrape_and_apply(
                     if key in lookup_map:
                         item["recruiter_linkedin"] = lookup_map[key]
                         _record_instahyre_app(item)
+        for pr in pending_db:
+            key = f"{(pr.get('name') or '').lower()}|{(pr.get('company') or '').lower()}"
+            if key in lookup_map:
+                pr["linkedin_url"] = lookup_map[key]
+                with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+                    conn.execute(
+                        "UPDATE instahyre_applications SET recruiter_linkedin = ? WHERE job_key = ?",
+                        (lookup_map[key], pr["job_key"]),
+                    )
+                    conn.commit()
+                recruiters.append(pr)
 
     # Deduplicate recruiter list by LinkedIn URL (or name+company) without any count cap
     unique_recruiters: list[dict[str, str]] = []

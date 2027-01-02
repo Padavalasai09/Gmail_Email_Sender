@@ -5,6 +5,7 @@ import asyncio
 import html
 import json
 import os
+import random
 import re
 import smtplib
 import sqlite3
@@ -513,6 +514,8 @@ def _ai_verify_job_match(
 
 def _source_priority(source_name: str) -> int:
     s = (source_name or "").lower()
+    if "<10 applicants" in s:
+        return 6  # Highest interview probability — always shown first!
     if any(k in s for k in ("linkedin", "naukri", "instahyre")):
         return 5
     if any(k in s for k in ("cutshort", "wellfound", "hirist", "indeed", "greenhouse", "lever", "ashby")):
@@ -899,7 +902,115 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
             await naukri_mgr.shutdown()
 
         # ------------------------------------------------------------------
-        # 2B. Instahyre Auto-Apply + Recruiter LinkedIn Extraction (ALL found)
+        # 2B. LinkedIn — STRICT MAX 10 JOBS TOTAL (extra-careful anti-bot pace!)
+        #     Phase A: Under 10 applicants first (up to 6 jobs)
+        #     Phase B: Fill remaining budget up to 10 total recent jobs
+        #     (NO hiring posts scan, NO auto-follow!)
+        # ------------------------------------------------------------------
+        li_cooldown = get_linkedin_cooldown_reason()
+        if li_cooldown:
+            print(f"[Autopilot] Skipping LinkedIn Jobs: {li_cooldown}")
+            warnings.append(li_cooldown)
+        else:
+            li_mgr = BrowserManager()
+            seen_li_urls: set[str] = set()
+            li_hit_wall = False
+            try:
+                async def _run_li_phase(label: str, limit: int, under_10: bool) -> None:
+                    nonlocal li_hit_wall
+                    if limit <= 0 or li_hit_wall or get_linkedin_cooldown_reason():
+                        return
+                    print(f"[Autopilot] LinkedIn {label} (max {limit} jobs, 8-14s human delay)...")
+                    j_stop = asyncio.Event()
+                    j_resume = asyncio.Event()
+
+                    async def _lj_log(lvl: str, msg: str) -> None:
+                        print(f"[LinkedInJobs:{lvl}] {msg}")
+                        if lvl == "warn" and any(k in msg.lower() for k in ("login", "checkpoint", "authwall", "rate", "unusual activity", "restricted")):
+                            nonlocal li_hit_wall
+                            li_hit_wall = True
+                            trigger_linkedin_cooldown(msg, hours=12.0)
+                            warnings.append(f"LinkedIn Jobs paused (12h cooldown): {msg}")
+                            j_stop.set()
+
+                    async def _lj_noop(*_args: Any) -> None:
+                        return None
+
+                    async def _lj_job(job: Any) -> None:
+                        j_title = str(getattr(job, "title", "") or "")
+                        j_co = str(getattr(job, "company", "") or "")
+                        j_exp = str(getattr(job, "experience_required", "") or "")
+                        j_desc = str(getattr(job, "description", "") or "")
+                        j_url = str(getattr(job, "apply_url", "") or getattr(job, "linkedin_job_url", "") or "")
+                        if j_url and j_url.lower() not in seen_li_urls:
+                            seen_li_urls.add(j_url.lower())
+                            if not _already_reported_external(j_url):
+                                external_links.append({
+                                    "title": j_title,
+                                    "company": j_co,
+                                    "exp": j_exp or "Check full JD via AI",
+                                    "salary": "",
+                                    "description": j_desc,
+                                    "source": label,
+                                    "url": j_url,
+                                })
+
+                    async def _lj_login(msg: str) -> None:
+                        nonlocal li_hit_wall
+                        li_hit_wall = True
+                        trigger_linkedin_cooldown(msg, hours=12.0)
+                        warnings.append(f"LinkedIn Jobs login needed (12h safety cooldown started): {msg}")
+                        j_stop.set()
+
+                    await run_linkedin_job_scrape(
+                        browser_manager=li_mgr,
+                        query=TARGET_ROLE,
+                        max_jobs=limit,
+                        location="India",
+                        company="",
+                        date_posted="past-24h",
+                        experience_levels=["entry-level", "associate"],
+                        job_types=["full-time"],
+                        workplace_types=[],
+                        easy_apply_only=False,
+                        under_10_applicants=under_10,
+                        sort_by="DD",
+                        candidate_years=1.5,
+                        candidate_skills=["Python", "SQL", "PySpark", "Databricks", "Azure Data Factory", "ETL/ELT"],
+                        resume_text="",
+                        experience_filter_mode="exclude-over",
+                        strict_title_match=True,
+                        small_orgs_priority=True,
+                        small_orgs_only=False,
+                        min_match_score=0,
+                        min_delay=8.0,
+                        max_delay=14.0,
+                        stop_event=j_stop,
+                        resume_event=j_resume,
+                        on_log=_lj_log,
+                        on_progress=_lj_noop,
+                        on_job_result=_lj_job,
+                        on_login_required=_lj_login,
+                    )
+
+                # Phase A: Under 10 applicants first (highest shortlist chance)
+                await _run_li_phase("LinkedIn Jobs (<10 Applicants)", limit=6, under_10=True)
+
+                # Human cooldown break before second LinkedIn search
+                remaining_li = 10 - len(seen_li_urls)
+                if remaining_li > 0 and not li_hit_wall and not get_linkedin_cooldown_reason():
+                    pause_s = random.uniform(12.0, 18.0)
+                    print(f"[Autopilot] Cooling down {pause_s:.1f}s before fetching {remaining_li} more LinkedIn job(s)...")
+                    await asyncio.sleep(pause_s)
+                    await _run_li_phase("LinkedIn Jobs", limit=remaining_li, under_10=False)
+            except Exception as exc:
+                warnings.append(f"LinkedIn Jobs error: {exc}")
+            finally:
+                await li_mgr.shutdown()
+
+        # ------------------------------------------------------------------
+        # 3. Instahyre Auto-Apply + Recruiter LinkedIn Lookup (ALL recruiters,
+        #    careful 8-13s delays, 1 query/recruiter, max 6 LinkedIn lookups/run)
         # ------------------------------------------------------------------
         try:
             print("[Autopilot] Scanning & auto-applying on Instahyre (Data Engineer, 0-1.5 yrs, >=10 LPA or unlisted)...")
@@ -926,87 +1037,6 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                     })
         except Exception as exc:
             warnings.append(f"Instahyre step error: {exc}")
-
-        # ------------------------------------------------------------------
-        # 3. LinkedIn — STRICTLY MAX 10 JOBS ONLY (no posts scan, no auto-follow!)
-        # ------------------------------------------------------------------
-        li_cooldown = get_linkedin_cooldown_reason()
-        if li_cooldown:
-            print(f"[Autopilot] Skipping LinkedIn Jobs: {li_cooldown}")
-            warnings.append(li_cooldown)
-        else:
-            li_mgr = BrowserManager()
-            try:
-                print("[Autopilot] Scanning LinkedIn Jobs ONLY (strict max 10 jobs, 6-10s delay; no posts/follow)...")
-                j_stop = asyncio.Event()
-                j_resume = asyncio.Event()
-
-                async def _lj_log(lvl: str, msg: str) -> None:
-                    print(f"[LinkedInJobs:{lvl}] {msg}")
-                    if lvl == "warn" and any(k in msg.lower() for k in ("login", "checkpoint", "authwall", "rate")):
-                        trigger_linkedin_cooldown(msg, hours=12.0)
-                        warnings.append(f"LinkedIn Jobs paused (12h cooldown): {msg}")
-                        j_stop.set()
-
-                async def _lj_noop(*_args: Any) -> None:
-                    return None
-
-                async def _lj_job(job: Any) -> None:
-                    j_title = str(getattr(job, "title", "") or "")
-                    j_co = str(getattr(job, "company", "") or "")
-                    j_exp = str(getattr(job, "experience_required", "") or "")
-                    j_desc = str(getattr(job, "description", "") or "")
-                    j_url = str(getattr(job, "apply_url", "") or getattr(job, "linkedin_job_url", "") or "")
-                    if j_url and not _already_reported_external(j_url):
-                        external_links.append({
-                            "title": j_title,
-                            "company": j_co,
-                            "exp": j_exp or "Check full JD via AI",
-                            "salary": "",
-                            "description": j_desc,
-                            "source": "LinkedIn Jobs",
-                            "url": j_url,
-                        })
-
-                async def _lj_login(msg: str) -> None:
-                    trigger_linkedin_cooldown(msg, hours=12.0)
-                    warnings.append(f"LinkedIn Jobs login needed (12h safety cooldown started): {msg}")
-                    j_stop.set()
-
-                await run_linkedin_job_scrape(
-                    browser_manager=li_mgr,
-                    query=TARGET_ROLE,
-                    max_jobs=10,
-                    location="India",
-                    company="",
-                    date_posted="past-24h",
-                    experience_levels=["entry-level", "associate"],
-                    job_types=["full-time"],
-                    workplace_types=[],
-                    easy_apply_only=False,
-                    under_10_applicants=False,
-                    sort_by="DD",
-                    candidate_years=1.5,
-                    candidate_skills=["Python", "SQL", "PySpark", "Databricks", "Azure Data Factory", "ETL/ELT"],
-                    resume_text="",
-                    experience_filter_mode="exclude-over",
-                    strict_title_match=True,
-                    small_orgs_priority=True,
-                    small_orgs_only=False,
-                    min_match_score=0,
-                    min_delay=6.0,
-                    max_delay=10.0,
-                    stop_event=j_stop,
-                    resume_event=j_resume,
-                    on_log=_lj_log,
-                    on_progress=_lj_noop,
-                    on_job_result=_lj_job,
-                    on_login_required=_lj_login,
-                )
-            except Exception as exc:
-                warnings.append(f"LinkedIn Jobs error: {exc}")
-            finally:
-                await li_mgr.shutdown()
 
     # ------------------------------------------------------------------
     # 4. Email Relevant Hiring Managers (deduped + capped)
