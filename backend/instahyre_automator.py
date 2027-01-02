@@ -223,17 +223,26 @@ class InstahyreBrowserManager:
 
 
 async def _find_recruiter_linkedin_on_linkedin(recruiters: list[dict[str, str]]) -> dict[str, str]:
-    """Looks up LinkedIn profile URLs for Instahyre recruiters using the saved LinkedIn session."""
+    """
+    Looks up LinkedIn profile URLs ONLY for Instahyre hiring team / recruiters,
+    using strict safety limits (1 query per recruiter, 6-10s delay, 12h cooldown on checkpoint).
+    """
     if not recruiters:
         return {}
+    from linkedin_safety import get_linkedin_cooldown_reason, trigger_linkedin_cooldown
     from scraper import BrowserManager
+
+    cd = get_linkedin_cooldown_reason()
+    if cd:
+        print(f"[Instahyre] Skipping LinkedIn recruiter lookup: {cd}")
+        return {}
 
     resolved: dict[str, str] = {}
     li_mgr = BrowserManager()
     try:
         ctx = await li_mgr.ensure_context()
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-        for r in recruiters:
+        for idx, r in enumerate(recruiters):
             name = (r.get("name") or "").strip()
             comp = (r.get("company") or "").strip()
             if not name:
@@ -241,32 +250,33 @@ async def _find_recruiter_linkedin_on_linkedin(recruiters: list[dict[str, str]])
             key = f"{name.lower()}|{comp.lower()}"
             if key in resolved:
                 continue
-            q_variants = [f"{name} {comp}".strip(), f"{name} talent acquisition".strip(), name]
+            # Single targeted search query per recruiter (never triple-query LinkedIn!)
+            q = f"{name} {comp}".strip()
             try:
-                for q in dict.fromkeys(q_variants):
-                    if not q:
-                        continue
-                    await page.goto(
-                        f"https://www.linkedin.com/search/results/people/?keywords={urllib.parse.quote(q)}",
-                        wait_until="domcontentloaded",
-                        timeout=25000,
-                    )
-                    await asyncio.sleep(random.uniform(2.0, 3.0))
-                    cur = (page.url or "").lower()
-                    if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
-                        break
-                    href = await page.evaluate(
-                        """() => {
-                            const a = document.querySelector('main a[href*="/in/"]');
-                            return a ? (a.getAttribute('href') || '').split('?')[0] : '';
-                        }"""
-                    )
-                    if href and "/in/" in href:
-                        full = href if href.startswith("http") else f"https://www.linkedin.com{href}"
-                        resolved[key] = full.rstrip("/")
-                        break
+                await page.goto(
+                    f"https://www.linkedin.com/search/results/people/?keywords={urllib.parse.quote(q)}",
+                    wait_until="domcontentloaded",
+                    timeout=25000,
+                )
+                await asyncio.sleep(random.uniform(3.0, 4.5))
+                cur = (page.url or "").lower()
+                if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
+                    trigger_linkedin_cooldown("Login/checkpoint hit during Instahyre recruiter lookup", hours=12.0)
+                    print("[Instahyre] LinkedIn login/checkpoint hit — activating 12h cooldown & stopping lookups.")
+                    break
+                href = await page.evaluate(
+                    """() => {
+                        const a = document.querySelector('main a[href*="/in/"]');
+                        return a ? (a.getAttribute('href') || '').split('?')[0] : '';
+                    }"""
+                )
+                if href and "/in/" in href:
+                    full = href if href.startswith("http") else f"https://www.linkedin.com{href}"
+                    resolved[key] = full.rstrip("/")
             except Exception:
                 continue
+            if idx < len(recruiters) - 1:
+                await asyncio.sleep(random.uniform(6.0, 10.0))
     finally:
         await li_mgr.shutdown()
     return resolved

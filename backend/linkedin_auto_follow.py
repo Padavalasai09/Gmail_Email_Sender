@@ -256,19 +256,31 @@ async def _run_follow_batch(max_follows: int, min_delay: float, max_delay: float
         ctx = await mgr.ensure_context()
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
 
+        from linkedin_safety import get_linkedin_cooldown_reason, trigger_linkedin_cooldown
+
+        cd = get_linkedin_cooldown_reason()
+        if cd:
+            print(f"[Follow] Skipping: {cd}")
+            return {"followed": 0, "already_following": 0, "no_button": 0, "stopped_reason": "cooldown"}
+
+        max_attempts = max(1, max_follows * 2)
         for i, tgt in enumerate(targets, start=1):
             if followed >= max_follows:
                 stopped_reason = f"reached_safe_cap_{max_follows}"
+                break
+            if i > max_attempts:
+                stopped_reason = f"reached_max_attempts_{max_attempts}"
                 break
             url = tgt["url"]
             src = tgt["source"]
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                await asyncio.sleep(random.uniform(2.2, 3.8))
+                await asyncio.sleep(random.uniform(3.5, 5.5))
                 status, name = await _follow_profile(page)
                 final_name = name or tgt["name"]
                 if status == "login_required":
-                    print(f"[Follow] LinkedIn login/checkpoint detected on {url} — stopping safely.")
+                    trigger_linkedin_cooldown("Login/checkpoint detected during auto-follow", hours=12.0)
+                    print(f"[Follow] LinkedIn login/checkpoint detected on {url} — activating 12h cooldown & stopping.")
                     stopped_reason = "login_or_checkpoint"
                     break
                 _record_follow(url, final_name, src, status)
@@ -304,9 +316,9 @@ async def _run_follow_batch(max_follows: int, min_delay: float, max_delay: float
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Safe LinkedIn Auto-Follow for Data Engineer hiring posters & hiring managers")
-    parser.add_argument("--max-follows", type=int, default=30)
-    parser.add_argument("--min-delay", type=float, default=5.0)
-    parser.add_argument("--max-delay", type=float, default=8.5)
+    parser.add_argument("--max-follows", type=int, default=5)
+    parser.add_argument("--min-delay", type=float, default=12.0)
+    parser.add_argument("--max-delay", type=float, default=18.0)
     args = parser.parse_args()
     asyncio.run(_run_follow_batch(args.max_follows, args.min_delay, args.max_delay))
 

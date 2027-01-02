@@ -35,6 +35,7 @@ from daily_autopilot import (  # noqa: E402
 )
 from priority_portals_scraper import scrape_priority_portals  # noqa: E402
 from scale_careers_scraper import scrape_scale_org_careers  # noqa: E402
+from linkedin_safety import get_linkedin_cooldown_reason, trigger_linkedin_cooldown  # noqa: E402
 from scraper import BrowserManager, run_linkedin_job_scrape  # noqa: E402
 from storage import utc_now_iso  # noqa: E402
 
@@ -359,80 +360,22 @@ async def _find_hiring_managers_on_linkedin(
     for m in seed_managers:
         _add(m.get("linkedin_url", ""), m.get("name", ""), m.get("headline", ""), m.get("tag", "Job Hiring Team"))
 
-    # Always run LinkedIn manager searches to gather ALL un-sent relevant profiles (no 10-profile cap!)
-    queries: list[tuple[str, str]] = []
-    for co in target_companies[:8]:
-        c = _clean_company(co)
-        if c:
-            queries.append((f"{c} {role} hiring manager", f"{c} Hiring Mgr"))
-            queries.append((f"{c} technical recruiter", f"{c} Recruiter"))
-    queries.extend([
-        (f"startup {role} hiring India", "Startup Hiring Mgr"),
-        (f"founding {role} hiring India", "Startup Leader"),
-        (f"{role} hiring manager startup India", "Small-Org Hiring Mgr"),
-        (f"data engineering lead startup India", "Small-Org Tech Lead"),
-        (f"{role} hiring manager India", "Hiring Manager"),
-        (f"{role} technical recruiter India", "Tech Recruiter"),
-        (f"talent acquisition {role} India", "Talent Acquisition"),
-    ])
-
-    mgr = BrowserManager()
-    try:
-        ctx = await mgr.ensure_context()
-        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-
-        for q, tag in queries:
-            search_url = f"https://www.linkedin.com/search/results/people/?keywords={urllib.parse.quote(q)}&origin=GLOBAL_SEARCH_HEADER"
-            try:
-                await page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
-                await asyncio.sleep(random.uniform(2.5, 4.0))
-            except Exception:
-                continue
-
-            cur = (page.url or "").lower()
-            if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
-                warnings.append("LinkedIn login/checkpoint required during Hiring Manager search — supplemented from saved DB profiles.")
-                break
-
-            with suppress(Exception):
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.65)")
-                await asyncio.sleep(1.0)
-
-            cards = await page.evaluate(
-                """() => {
-                    const out = [];
-                    const links = Array.from(document.querySelectorAll('a[href*="/in/"]'));
-                    const seen = new Set();
-                    for (const a of links) {
-                        const href = (a.getAttribute('href') || '').split('?')[0];
-                        if (!href.includes('/in/') || seen.has(href)) continue;
-                        const card = a.closest('li, div.entity-result, div[data-chameleon-result-urn]');
-                        if (!card) continue;
-                        const rawText = (card.innerText || '').trim().split('\\n').map(s => s.trim()).filter(Boolean);
-                        if (rawText.length === 0) continue;
-                        const name = rawText[0].replace(/\\s*•.*$/, '').slice(0, 70);
-                        if (!name || name.toLowerCase().includes('linkedin member')) continue;
-                        const headline = rawText.find((line, idx) => idx > 0 && line.length > 10 && !/^\\d/.test(line) && !line.toLowerCase().includes('mutual connection')) || '';
-                        seen.add(href);
-                        out.push({ url: href.startsWith('http') ? href : 'https://www.linkedin.com' + href, name, headline });
-                        if (out.length >= 30) break;
-                    }
-                    return out;
-                }"""
-            )
-            for c in (cards or []):
-                hl = str(c.get("headline") or "")
-                # Favor genuine hiring managers / recruiters / data leaders
-                _add(str(c.get("url") or ""), str(c.get("name") or ""), hl, tag)
-    except Exception as exc:
-        warnings.append(f"LinkedIn manager search note: {exc}")
-    finally:
-        await mgr.shutdown()
-
-    # Also include ALL un-sent saved DB hiring team / DE hiring posters (no 10-profile cap!)
+    # Safety policy: do NOT hammer LinkedIn People Search — collect hiring managers ONLY from
+    # seed job hiring teams + saved local DB (including Instahyre recruiters), with NO 10-profile cap!
     if DB_PATH.exists():
         with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
             conn.row_factory = sqlite3.Row
+            # Instahyre recruiters saved with resolved LinkedIn URLs
+            with suppress(Exception):
+                for row in conn.execute(
+                    "SELECT recruiter_name, recruiter_title, company, recruiter_linkedin FROM instahyre_applications WHERE recruiter_linkedin LIKE '%linkedin.com/in/%'"
+                ).fetchall():
+                    _add(
+                        str(row["recruiter_linkedin"] or ""),
+                        str(row["recruiter_name"] or ""),
+                        f"{row['recruiter_title'] or 'Recruiter'} @ {row['company'] or ''}".strip(),
+                        "Instahyre Recruiter",
+                    )
             for row in conn.execute(
                 "SELECT hiring_team_json FROM job_results WHERE hiring_team_json IS NOT NULL AND hiring_team_json != '[]'"
             ).fetchall():
@@ -594,82 +537,80 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
     candidates: list[dict[str, Any]] = []
     seed_managers: list[dict[str, str]] = []
 
-    print(f"[Digest] STRICT LinkedIn-only scan for '{role}' posted in past {hours}h (min {min_managers} hiring managers)...")
+    print(f"[Digest] STRICT LinkedIn-Jobs-only scan (max 10 jobs, NO feed/people-search spam) for '{role}'...")
 
-    # STRICTLY LinkedIn ONLY: Home Feed (people you follow) + LinkedIn Jobs section!
-    li_mgr = BrowserManager()
-    try:
-        feed_jobs, feed_posters, feed_warnings = await _scan_linkedin_feed_posts(
-            mgr=li_mgr, role=role, hours=hours
-        )
-        candidates.extend(feed_jobs)
-        seed_managers.extend(feed_posters)
-        warnings.extend(feed_warnings)
+    # STRICTLY LinkedIn Jobs (max 10 jobs only!) — NO feed scrolling, NO bulk people searches!
+    li_cooldown = get_linkedin_cooldown_reason()
+    if li_cooldown:
+        warnings.append(li_cooldown)
+    else:
+        li_mgr = BrowserManager()
+        try:
+            stop_ev = asyncio.Event()
+            resume_ev = asyncio.Event()
 
-        stop_ev = asyncio.Event()
-        resume_ev = asyncio.Event()
+            async def _noop(*_args: Any) -> None:
+                return None
 
-        async def _noop(*_args: Any) -> None:
-            return None
+            async def _on_login(msg: str) -> None:
+                trigger_linkedin_cooldown(msg, hours=12.0)
+                warnings.append(f"LinkedIn Jobs login needed (12h safety cooldown): {msg}")
+                stop_ev.set()
 
-        async def _on_login(msg: str) -> None:
-            warnings.append(f"LinkedIn Jobs login needed: {msg}")
-            stop_ev.set()
+            async def _on_job(job: Any) -> None:
+                u = str(getattr(job, "apply_url", "") or getattr(job, "linkedin_job_url", "") or "")
+                if u:
+                    candidates.append({
+                        "title": str(getattr(job, "title", "") or ""),
+                        "company": str(getattr(job, "company", "") or ""),
+                        "exp": str(getattr(job, "experience_required", "") or ""),
+                        "salary": "",
+                        "description": str(getattr(job, "description", "") or ""),
+                        "source": "LinkedIn Jobs",
+                        "url": u,
+                    })
+                for tm in (getattr(job, "hiring_team", []) or []):
+                    seed_managers.append({
+                        "name": str(getattr(tm, "name", "") or ""),
+                        "headline": str(getattr(tm, "title", "") or ""),
+                        "linkedin_url": str(getattr(tm, "linkedin_url", "") or ""),
+                        "tag": f"{getattr(job, 'company', '')} Hiring Team".strip(),
+                    })
 
-        async def _on_job(job: Any) -> None:
-            u = str(getattr(job, "apply_url", "") or getattr(job, "linkedin_job_url", "") or "")
-            if u:
-                candidates.append({
-                    "title": str(getattr(job, "title", "") or ""),
-                    "company": str(getattr(job, "company", "") or ""),
-                    "exp": str(getattr(job, "experience_required", "") or ""),
-                    "salary": "",
-                    "description": str(getattr(job, "description", "") or ""),
-                    "source": "LinkedIn Jobs",
-                    "url": u,
-                })
-            for tm in (getattr(job, "hiring_team", []) or []):
-                seed_managers.append({
-                    "name": str(getattr(tm, "name", "") or ""),
-                    "headline": str(getattr(tm, "title", "") or ""),
-                    "linkedin_url": str(getattr(tm, "linkedin_url", "") or ""),
-                    "tag": f"{getattr(job, 'company', '')} Hiring Team".strip(),
-                })
-
-        await run_linkedin_job_scrape(
-            browser_manager=li_mgr,
-            query=role,
-            max_jobs=20,
-            location="India",
-            company="",
-            date_posted=_date_posted_bucket(hours),
-            experience_levels=["entry-level", "associate"],
-            job_types=["full-time"],
-            workplace_types=[],
-            easy_apply_only=False,
-            under_10_applicants=False,
-            sort_by="DD",
-            candidate_years=1.5,
-            candidate_skills=["Python", "SQL", "PySpark", "Databricks", "Azure Data Factory", "ETL/ELT"],
-            resume_text="",
-            experience_filter_mode="strict-range",
-            strict_title_match=True,
-            small_orgs_priority=True,
-            small_orgs_only=False,
-            min_match_score=0,
-            min_delay=3.0,
-            max_delay=5.0,
-            stop_event=stop_ev,
-            resume_event=resume_ev,
-            on_log=_noop,
-            on_progress=_noop,
-            on_job_result=_on_job,
-            on_login_required=_on_login,
-        )
-    except Exception as exc:
-        warnings.append(f"LinkedIn Jobs note: {exc}")
-    finally:
-        await li_mgr.shutdown()
+            await run_linkedin_job_scrape(
+                browser_manager=li_mgr,
+                query=role,
+                max_jobs=10,
+                location="India",
+                company="",
+                date_posted=_date_posted_bucket(hours),
+                experience_levels=["entry-level", "associate"],
+                job_types=["full-time"],
+                workplace_types=[],
+                easy_apply_only=False,
+                under_10_applicants=False,
+                sort_by="DD",
+                candidate_years=1.5,
+                candidate_skills=["Python", "SQL", "PySpark", "Databricks", "Azure Data Factory", "ETL/ELT"],
+                resume_text="",
+                experience_filter_mode="strict-range",
+                strict_title_match=True,
+                small_orgs_priority=True,
+                small_orgs_only=False,
+                min_match_score=0,
+                min_delay=6.0,
+                max_delay=10.0,
+                stop_event=stop_ev,
+                resume_event=resume_ev,
+                on_log=_noop,
+                on_progress=_noop,
+                on_job_result=_on_job,
+                on_login_required=_on_login,
+            )
+        except Exception as exc:
+            warnings.append(f"LinkedIn Jobs note: {exc}")
+        finally:
+            await li_mgr.shutdown()
 
     # Deduplicate + skip previously sent digest jobs + prioritize top portals before AI full-JD screening
     prev_sent_jobs = _load_previously_sent_jobs()
