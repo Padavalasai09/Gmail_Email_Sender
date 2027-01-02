@@ -42,6 +42,7 @@ from naukri_automator import (  # noqa: E402
 )
 from scale_careers_scraper import scrape_scale_org_careers  # noqa: E402
 from priority_portals_scraper import PRIORITY_PORTALS, scrape_priority_portals  # noqa: E402
+from linkedin_auto_follow import _run_follow_batch  # noqa: E402
 from scraper import BrowserManager, run_linkedin_job_scrape, run_linkedin_post_scrape  # noqa: E402
 from storage import (  # noqa: E402
     init_db,
@@ -595,6 +596,7 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
 
       <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
         <strong>Naukri Resume Re-Upload &amp; Freshness:</strong> {html.escape(naukri_refresh)}
+        <br/><strong>LinkedIn Hiring Managers/Posters Followed:</strong> {int(report.get('linkedin_followed_count', 0))}
       </div>
 
       <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
@@ -644,7 +646,8 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
     naukri_applied: list[dict[str, str]] = []
     hm_emailed: list[dict[str, str]] = []
     external_links: list[dict[str, str]] = []
-    naukri_refresh_msg = "Skipped (dry-run / browser disabled)"
+    linkedin_followed_count = 0
+    naukri_refresh_msg = "Skipped (morning-only resume refresh — runs only at 08:00 AM IST)."
 
     if not resume_pdf:
         warnings.append("Resume PDF not found in backend/data/tmp_resumes/ — outreach emails will send without attachment.")
@@ -989,6 +992,17 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
         finally:
             await li_mgr.shutdown()
 
+        # ------------------------------------------------------------------
+        # 3B. Safe LinkedIn Follow-Only Batch (8/run = 24/day, never Connect)
+        # ------------------------------------------------------------------
+        if not dry_run:
+            try:
+                print("[Autopilot] Following up to 8 new Data Engineer hiring posters/managers (Follow-only)...")
+                follow_summary = await _run_follow_batch(max_follows=8, min_delay=5.0, max_delay=8.5)
+                linkedin_followed_count = int(follow_summary.get("followed") or 0)
+            except Exception as exc:
+                warnings.append(f"LinkedIn follow batch warning: {exc}")
+
     # ------------------------------------------------------------------
     # 4. Email Relevant Hiring Managers (deduped + capped)
     # ------------------------------------------------------------------
@@ -1086,6 +1100,7 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
         "naukri_refresh": naukri_refresh_msg,
         "naukri_applied": naukri_applied,
         "hiring_managers_emailed": hm_emailed,
+        "linkedin_followed_count": linkedin_followed_count,
         "external_links": dedup_ext[:40],
         "warnings": warnings,
     }
