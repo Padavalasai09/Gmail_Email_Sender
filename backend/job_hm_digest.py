@@ -256,6 +256,72 @@ async def _scan_linkedin_feed_posts(
     return job_cands, posters, warnings
 
 
+def _ensure_digest_ledgers() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS digest_sent_managers (
+                linkedin_url TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                tag TEXT NOT NULL DEFAULT '',
+                sent_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS digest_sent_jobs (
+                job_url TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                company TEXT NOT NULL DEFAULT '',
+                sent_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+
+
+def _load_previously_sent_managers() -> set[str]:
+    _ensure_digest_ledgers()
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        rows = conn.execute("SELECT linkedin_url FROM digest_sent_managers").fetchall()
+    return {str(r[0]).lower() for r in rows}
+
+
+def _load_previously_sent_jobs() -> set[str]:
+    _ensure_digest_ledgers()
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        rows = conn.execute("SELECT job_url FROM digest_sent_jobs").fetchall()
+    return {str(r[0]).strip().lower() for r in rows}
+
+
+def _record_sent_managers(managers: list[dict[str, str]]) -> None:
+    _ensure_digest_ledgers()
+    now = utc_now_iso()
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        for m in managers:
+            norm = _normalize_in_url(str(m.get("linkedin_url") or "")).lower()
+            if not norm:
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO digest_sent_managers (linkedin_url, name, tag, sent_at) VALUES (?, ?, ?, ?)",
+                (norm, str(m.get("name") or ""), str(m.get("tag") or ""), now),
+            )
+        conn.commit()
+
+
+def _record_sent_jobs(jobs: list[dict[str, Any]]) -> None:
+    _ensure_digest_ledgers()
+    now = utc_now_iso()
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
+        for j in jobs:
+            u = str(j.get("url") or "").strip().lower()
+            if not u:
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO digest_sent_jobs (job_url, title, company, sent_at) VALUES (?, ?, ?, ?)",
+                (u, str(j.get("title") or ""), str(j.get("company") or ""), now),
+            )
+        conn.commit()
+
+
 async def _find_hiring_managers_on_linkedin(
     *,
     role: str,
@@ -264,12 +330,14 @@ async def _find_hiring_managers_on_linkedin(
     seed_managers: list[dict[str, str]],
 ) -> tuple[list[dict[str, str]], list[str]]:
     """
-    Finds >= min_managers relevant Hiring Managers / Recruiters LinkedIn profile URLs.
-    READ-ONLY — NEVER clicks Connect or Follow!
+    Finds >= min_managers NEW relevant Hiring Managers / Recruiters LinkedIn profile URLs.
+    Skips everyone already sent in previous digests! READ-ONLY — NEVER clicks Connect or Follow!
     """
     warnings: list[str] = []
     found: list[dict[str, str]] = []
-    seen_urls: set[str] = set()
+    already_sent = _load_previously_sent_managers()
+    seen_urls: set[str] = set(already_sent)
+    print(f"[Digest] Skipping {len(already_sent)} previously sent hiring manager profile(s).")
 
     def _add(url: str, name: str, headline: str, tag: str) -> None:
         norm = _normalize_in_url(url)
@@ -606,14 +674,15 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
     finally:
         await li_mgr.shutdown()
 
-    # Deduplicate + prioritize top portals before AI full-JD screening
-    seen_u: set[str] = set()
+    # Deduplicate + skip previously sent digest jobs + prioritize top portals before AI full-JD screening
+    prev_sent_jobs = _load_previously_sent_jobs()
+    seen_u: set[str] = set(prev_sent_jobs)
     unique_cands: list[dict[str, Any]] = []
     for c in candidates:
         u = c.get("url", "").strip()
-        if not u or u in seen_u:
+        if not u or u.lower() in seen_u:
             continue
-        seen_u.add(u)
+        seen_u.add(u.lower())
         unique_cands.append(c)
     unique_cands.sort(key=lambda x: -_source_priority(str(x.get("source") or "")))
 
@@ -687,6 +756,9 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
         html_body=html_body,
         plain_body=plain_body,
     )
+    if ok:
+        _record_sent_managers(managers)
+        _record_sent_jobs(verified_jobs)
     print(f"[Digest] Email sent to {USER_EMAIL}: ok={ok} ({msg}) | jobs={len(verified_jobs)} | managers={len(managers)}")
 
     result = {
