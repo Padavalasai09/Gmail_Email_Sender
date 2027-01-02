@@ -181,11 +181,63 @@ export default function Home() {
   const [hunterMessage, setHunterMessage] = useState("");
   const [hunterRecipientMessage, setHunterRecipientMessage] = useState("");
   const [hunterClearing, setHunterClearing] = useState(false);
+  const [autopilotRunning, setAutopilotRunning] = useState(false);
+  const [autopilotStarting, setAutopilotStarting] = useState(false);
+  const [autopilotLastRun, setAutopilotLastRun] = useState<{
+    finished_at_ist?: string;
+    naukri_applied?: number;
+    hiring_managers_emailed?: number;
+    external_links?: number;
+  } | null>(null);
+  const [autopilotMsg, setAutopilotMsg] = useState("");
 
   useEffect(() => {
     setRecipients(loadRecipients());
     setRecipientsLoaded(true);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    async function pollAutopilot() {
+      try {
+        const res = await fetch("/api/autopilot/status", { cache: "no-store" });
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as {
+          running?: boolean;
+          last_run?: {
+            finished_at_ist?: string;
+            naukri_applied?: number;
+            hiring_managers_emailed?: number;
+            external_links?: number;
+          } | null;
+        };
+        setAutopilotRunning(Boolean(data.running));
+        if (data.last_run) setAutopilotLastRun(data.last_run);
+      } catch {}
+    }
+    void pollAutopilot();
+    const t = window.setInterval(() => { void pollAutopilot(); }, 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(t);
+    };
+  }, []);
+
+  async function handleRunAutopilot() {
+    setAutopilotStarting(true);
+    setAutopilotMsg("");
+    try {
+      const res = await fetch("/api/autopilot/run", { method: "POST" });
+      const data = (await res.json()) as { started?: boolean; running?: boolean; message?: string; error?: string };
+      if (!res.ok) throw new Error(data.error || data.message || "Could not start autopilot (is local bridge running?).");
+      setAutopilotRunning(Boolean(data.running));
+      setAutopilotMsg(data.message || "Autopilot started!");
+    } catch (err) {
+      setAutopilotMsg(err instanceof Error ? err.message : "Could not trigger autopilot.");
+    } finally {
+      setAutopilotStarting(false);
+    }
+  }
 
   useEffect(() => {
     if (recipientsLoaded) saveRecipients(recipients);
@@ -897,6 +949,61 @@ export default function Home() {
               </svg>
               <span>Sent securely through your connected Gmail account</span>
             </div>
+
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginTop: 14 }}>
+              <button
+                type="button"
+                onClick={() => void handleRunAutopilot()}
+                disabled={autopilotStarting || autopilotRunning}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  height: 40,
+                  padding: "0 18px",
+                  borderRadius: 12,
+                  border: 0,
+                  cursor: autopilotStarting || autopilotRunning ? "not-allowed" : "pointer",
+                  fontWeight: 700,
+                  fontSize: 13.5,
+                  color: "#ffffff",
+                  background: autopilotRunning
+                    ? "linear-gradient(135deg,#0ea5e9,#6366f1)"
+                    : "linear-gradient(135deg,#4f46e5,#059669)",
+                  boxShadow: "0 10px 24px rgba(79,70,229,0.28)",
+                  opacity: autopilotStarting ? 0.7 : 1,
+                }}
+              >
+                <span style={{ fontSize: 14 }}>{autopilotRunning ? "⏳" : "⚡"}</span>
+                <span>
+                  {autopilotRunning
+                    ? "Autopilot Running..."
+                    : autopilotStarting
+                      ? "Starting Autopilot..."
+                      : "Run Daily Autopilot Now"}
+                </span>
+              </button>
+              {autopilotLastRun && (
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: "#334155",
+                    background: "rgba(255,255,255,0.78)",
+                    border: "1px solid rgba(148,163,184,0.35)",
+                    padding: "6px 11px",
+                    borderRadius: 999,
+                  }}
+                >
+                  Last run: {autopilotLastRun.finished_at_ist || "—"} &middot; {autopilotLastRun.naukri_applied ?? 0} Naukri &middot; {autopilotLastRun.hiring_managers_emailed ?? 0} HMs &middot; {autopilotLastRun.external_links ?? 0} Links
+                </span>
+              )}
+            </div>
+            {autopilotMsg && (
+              <p style={{ margin: "8px 0 0", fontSize: 12, fontWeight: 600, color: "#3730a3" }}>
+                {autopilotMsg}
+              </p>
+            )}
           </div>
 
           <div className="hero-art" aria-hidden="true">

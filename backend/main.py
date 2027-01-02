@@ -2173,6 +2173,62 @@ async def remove_external_application(app_id: str) -> dict[str, Any]:
     return {"deleted": True, "app_id": app_id}
 
 
+# ---------------------------------------------------------------------------
+# Manual Daily Autopilot Trigger Endpoints
+# ---------------------------------------------------------------------------
+
+_autopilot_proc: Optional[Any] = None
+
+
+@app.get("/api/autopilot/status")
+async def get_autopilot_status() -> dict[str, Any]:
+    global _autopilot_proc
+    running = _autopilot_proc is not None and _autopilot_proc.poll() is None
+    last_run: Optional[dict[str, Any]] = None
+    try:
+        import sqlite3
+        db_file = Path(__file__).resolve().parent / "data" / "runs.db"
+        if db_file.exists():
+            with sqlite3.connect(db_file, timeout=10.0) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT run_id, slot, started_at, finished_at, dry_run, summary_json FROM autopilot_runs ORDER BY started_at DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    summary = json.loads(row["summary_json"] or "{}")
+                    last_run = {
+                        "run_id": row["run_id"],
+                        "slot": row["slot"],
+                        "finished_at_ist": summary.get("finished_at_ist") or row["finished_at"],
+                        "naukri_applied": len(summary.get("naukri_applied") or []),
+                        "hiring_managers_emailed": len(summary.get("hiring_managers_emailed") or []),
+                        "external_links": len(summary.get("external_links") or []),
+                        "warnings": summary.get("warnings") or [],
+                    }
+    except Exception:
+        pass
+    return {"running": running, "last_run": last_run}
+
+
+@app.post("/api/autopilot/run")
+async def trigger_autopilot_run() -> dict[str, Any]:
+    import subprocess
+    global _autopilot_proc
+    if _autopilot_proc is not None and _autopilot_proc.poll() is None:
+        return {"started": False, "running": True, "message": "Autopilot is already running."}
+    script_path = Path(__file__).resolve().parent / "daily_autopilot.py"
+    _autopilot_proc = subprocess.Popen(
+        [sys.executable, str(script_path), "--slot", "manual-ui"],
+        cwd=str(Path(__file__).resolve().parent.parent),
+    )
+    return {
+        "started": True,
+        "running": True,
+        "pid": _autopilot_proc.pid,
+        "message": "Daily Autopilot started! Report email will be sent to padavalasai851@gmail.com when complete.",
+    }
+
+
 if __name__ == "__main__":
     import uvicorn
 

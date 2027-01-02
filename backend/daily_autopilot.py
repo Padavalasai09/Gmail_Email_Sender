@@ -41,7 +41,8 @@ from naukri_automator import (  # noqa: E402
     run_naukri_scrape_and_apply,
 )
 from scale_careers_scraper import scrape_scale_org_careers  # noqa: E402
-from scraper import BrowserManager, run_linkedin_post_scrape  # noqa: E402
+from priority_portals_scraper import PRIORITY_PORTALS, scrape_priority_portals  # noqa: E402
+from scraper import BrowserManager, run_linkedin_job_scrape, run_linkedin_post_scrape  # noqa: E402
 from storage import (  # noqa: E402
     init_db,
     list_applied_naukri_job_ids,
@@ -507,6 +508,21 @@ def _ai_verify_job_match(
         return {"is_match": ok, "exp_required": exp_lbl, "match_score": 55 if ok else 0, "reason": "Fallback rule check"}
 
 
+def _source_priority(source_name: str) -> int:
+    s = (source_name or "").lower()
+    if any(k in s for k in ("linkedin", "naukri", "instahyre")):
+        return 5
+    if any(k in s for k in ("cutshort", "wellfound", "hirist", "indeed", "greenhouse", "lever", "ashby")):
+        return 4
+    if any(k in s for k in ("foundit", "weekday", "jobicy", "himalayas", "arbeitnow", "remotive", "remote ok")):
+        return 3
+    if "jooble" in s:
+        return 2
+    if "adzuna" in s:
+        return 1  # Backup only — never crowds out priority portals
+    return 2
+
+
 def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
     now_ist = report["finished_at_ist"]
     slot = report["slot"]
@@ -591,9 +607,16 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
         <table style='width:100%;border-collapse:collapse;'>{_rows(hm_rows)}</table>
       </div>
 
-      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;'>
-        <h3 style='margin:0 0 8px;font-size:15px;'>3. Strictly Matched External Sites to Apply ({len(ext_links)})</h3>
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
+        <h3 style='margin:0 0 8px;font-size:15px;'>3. Strictly Matched Jobs &amp; External Links ({len(ext_links)})</h3>
         <table style='width:100%;border-collapse:collapse;'>{_rows(ext_rows)}</table>
+      </div>
+
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;'>
+        <h3 style='margin:0 0 8px;font-size:14px;'>Quick-Open Priority Portals (Fresh Data Engineer Searches)</h3>
+        <div style='line-height:2.1;'>
+          {"".join(f"<a href='{html.escape(p['search_url'])}' style='display:inline-block;margin:0 6px 6px 0;padding:4px 10px;border-radius:999px;background:#eef2ff;color:#3730a3;font-size:12px;font-weight:700;text-decoration:none;'>{'★' * int(p['priority'])} {html.escape(p['label'])}</a>" for p in PRIORITY_PORTALS)}
+        </div>
       </div>
 
       {warn_html}
@@ -671,7 +694,30 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                 })
 
     # ------------------------------------------------------------------
-    # 1B. Scale & High-Growth Organizations Direct Career Pages (95+ orgs)
+    # 1A. Top-Priority Indian/Product Portals (Instahyre, Cutshort, Wellfound, Hirist, Indeed, Foundit, Weekday)
+    # ------------------------------------------------------------------
+    print("[Autopilot] Checking priority portals (Instahyre, Cutshort, Wellfound, Hirist, Indeed, Foundit, Weekday)...")
+    try:
+        pp_items, pp_counts = scrape_priority_portals(("data engineer",))
+        print(f"[Autopilot] Priority portals found {len(pp_items)} listings: {pp_counts}")
+        for pj in pp_items:
+            u = str(pj.get("url") or "")
+            if not u or _already_reported_external(u):
+                continue
+            external_links.append({
+                "title": str(pj.get("title") or ""),
+                "company": str(pj.get("company") or ""),
+                "exp": str(pj.get("exp") or "Check full JD via AI"),
+                "salary": "",
+                "description": str(pj.get("description") or ""),
+                "source": str(pj.get("source") or "Priority Portal"),
+                "url": u,
+            })
+    except Exception as exc:
+        warnings.append(f"Priority portals scan warning: {exc}")
+
+    # ------------------------------------------------------------------
+    # 1B. Scale & High-Growth Organizations Direct Career Pages (98 orgs)
     # ------------------------------------------------------------------
     print("[Autopilot] Scraping 95+ scale organizations' Greenhouse/Lever/Ashby career boards...")
     try:
@@ -805,6 +851,71 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
         # ------------------------------------------------------------------
         li_mgr = BrowserManager()
         try:
+            print("[Autopilot] Scanning LinkedIn Jobs (past 24h, Entry/Associate, Data Engineer)...")
+            j_stop = asyncio.Event()
+            j_resume = asyncio.Event()
+
+            async def _lj_log(lvl: str, msg: str) -> None:
+                print(f"[LinkedInJobs:{lvl}] {msg}")
+                if lvl == "warn" and ("login" in msg.lower() or "checkpoint" in msg.lower()):
+                    warnings.append(f"LinkedIn Jobs: {msg}")
+                    j_stop.set()
+
+            async def _lj_noop(*_args: Any) -> None:
+                return None
+
+            async def _lj_job(job: Any) -> None:
+                j_title = str(getattr(job, "title", "") or "")
+                j_co = str(getattr(job, "company", "") or "")
+                j_exp = str(getattr(job, "experience_required", "") or "")
+                j_desc = str(getattr(job, "description", "") or "")
+                j_url = str(getattr(job, "apply_url", "") or getattr(job, "linkedin_job_url", "") or "")
+                if j_url and not _already_reported_external(j_url):
+                    external_links.append({
+                        "title": j_title,
+                        "company": j_co,
+                        "exp": j_exp or "Check full JD via AI",
+                        "salary": "",
+                        "description": j_desc,
+                        "source": "LinkedIn Jobs",
+                        "url": j_url,
+                    })
+
+            async def _lj_login(msg: str) -> None:
+                warnings.append(f"LinkedIn Jobs login needed: {msg}")
+                j_stop.set()
+
+            await run_linkedin_job_scrape(
+                browser_manager=li_mgr,
+                query=TARGET_ROLE,
+                max_jobs=15,
+                location="India",
+                company="",
+                date_posted="past-24h",
+                experience_levels=["entry-level", "associate"],
+                job_types=["full-time"],
+                workplace_types=[],
+                easy_apply_only=False,
+                under_10_applicants=False,
+                sort_by="DD",
+                candidate_years=1.5,
+                candidate_skills=["Python", "SQL", "PySpark", "Databricks", "Azure Data Factory", "ETL/ELT"],
+                resume_text="",
+                experience_filter_mode="exclude-over",
+                strict_title_match=True,
+                small_orgs_priority=True,
+                small_orgs_only=False,
+                min_match_score=0,
+                min_delay=3.0,
+                max_delay=5.5,
+                stop_event=j_stop,
+                resume_event=j_resume,
+                on_log=_lj_log,
+                on_progress=_lj_noop,
+                on_job_result=_lj_job,
+                on_login_required=_lj_login,
+            )
+
             print("[Autopilot] Scanning LinkedIn hiring posts (past 24h, Data Engineer)...")
             stop_ev = asyncio.Event()
             resume_ev = asyncio.Event()
@@ -931,9 +1042,12 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
         seen_ext.add(u)
         dedup_raw_ext.append(e)
 
-    print(f"[Autopilot] AI-reading full descriptions of {min(len(dedup_raw_ext), 45)} candidate external jobs...")
+    # Sort priority portals FIRST (5★ LinkedIn/Naukri/Instahyre → 4★ Cutshort/Wellfound/Hirist/Indeed/Scale → 1★ Adzuna last!)
+    dedup_raw_ext.sort(key=lambda x: -_source_priority(str(x.get("source") or "")))
+
+    print(f"[Autopilot] AI-reading full descriptions of {min(len(dedup_raw_ext), 55)} candidate jobs (priority portals first)...")
     verified_ext: list[dict[str, Any]] = []
-    for e in dedup_raw_ext[:45]:
+    for e in dedup_raw_ext[:55]:
         verdict = _ai_verify_job_match(
             env=env,
             title=e.get("title", ""),
@@ -958,7 +1072,8 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
         if not dry_run:
             _mark_reported_external(e["url"], e["company"], e["title"], verdict["exp_required"], e["source"])
 
-    verified_ext.sort(key=lambda x: -int(x.get("score") or 0))
+    # Final sort: priority portals first, then highest AI match score
+    verified_ext.sort(key=lambda x: (-_source_priority(str(x.get("source") or "")), -int(x.get("score") or 0)))
     dedup_ext = verified_ext
 
     # ------------------------------------------------------------------
