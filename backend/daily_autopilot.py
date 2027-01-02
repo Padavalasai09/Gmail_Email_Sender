@@ -10,6 +10,7 @@ import smtplib
 import sqlite3
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -43,6 +44,7 @@ from naukri_automator import (  # noqa: E402
 from scale_careers_scraper import scrape_scale_org_careers  # noqa: E402
 from priority_portals_scraper import PRIORITY_PORTALS, scrape_priority_portals  # noqa: E402
 from linkedin_auto_follow import _run_follow_batch  # noqa: E402
+from instahyre_automator import run_instahyre_scrape_and_apply  # noqa: E402
 from scraper import BrowserManager, run_linkedin_job_scrape, run_linkedin_post_scrape  # noqa: E402
 from storage import (  # noqa: E402
     init_db,
@@ -529,6 +531,8 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
     slot = report["slot"]
     naukri_refresh = report["naukri_refresh"]
     naukri_applied = report["naukri_applied"]
+    instahyre_applied = report.get("instahyre_applied") or []
+    instahyre_recruiters = report.get("instahyre_recruiters") or []
     hm_emailed = report["hiring_managers_emailed"]
     ext_links = report["external_links"]
     warnings = report["warnings"]
@@ -544,6 +548,31 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
         f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><a href='{html.escape(j['url'])}'>Open JD</a></td></tr>"
         for j in naukri_applied
     ]
+    instahyre_rows = [
+        f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{html.escape(j['title'])}</strong><br/>"
+        f"<span style='color:#64748b;font-size:12px;'>{html.escape(j.get('company',''))} &middot; {html.escape(j.get('experience_text',''))} &middot; {html.escape(j.get('salary_text','Not disclosed'))}"
+        + (f" &middot; Recruiter: {html.escape(j['recruiter_name'])}" if j.get("recruiter_name") else "")
+        + f"</span></td>"
+        f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;white-space:nowrap;'><a href='{html.escape(j.get('job_url','https://www.instahyre.com/candidate/opportunities/'))}'>Open JD</a></td></tr>"
+        for j in instahyre_applied
+    ]
+    instahyre_rec_rows = []
+    for r in instahyre_recruiters:
+        r_name = str(r.get("name") or "Recruiter")
+        r_comp = str(r.get("company") or "")
+        r_title = str(r.get("title") or "Recruiter / Hiring Team")
+        r_li = str(r.get("linkedin_url") or "").strip()
+        if r_li:
+            link_html = f"<a href='{html.escape(r_li)}' style='color:#0284c7;font-weight:700;'>Open LinkedIn &rarr;</a>"
+        else:
+            q = urllib.parse.quote(f"{r_name} {r_comp}".strip())
+            link_html = f"<a href='https://www.linkedin.com/search/results/people/?keywords={q}' style='color:#4f46e5;font-weight:700;'>Search LinkedIn &rarr;</a>"
+        instahyre_rec_rows.append(
+            f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{html.escape(r_name)}</strong>"
+            + (f" <span style='color:#64748b;font-size:12px;'>({html.escape(r_comp)})</span>" if r_comp else "")
+            + f"<br/><span style='color:#64748b;font-size:12px;'>{html.escape(r_title)}</span></td>"
+            f"<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;white-space:nowrap;'>{link_html}</td></tr>"
+        )
     hm_rows = [
         f"<tr><td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;'><strong>{html.escape(h['email'])}</strong><br/>"
         f"<span style='color:#64748b;font-size:12px;'>{html.escape(h['company'])} &middot; {html.escape(h['role'])} ({html.escape(h['exp'])})</span></td>"
@@ -584,6 +613,10 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
             <div style='font-size:11px;color:#64748b;'>Naukri Applied</div>
           </td>
           <td style='background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px;text-align:center;'>
+            <div style='font-size:22px;font-weight:800;color:#7c3aed;'>{len(instahyre_applied)}</div>
+            <div style='font-size:11px;color:#64748b;'>Instahyre Applied</div>
+          </td>
+          <td style='background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px;text-align:center;'>
             <div style='font-size:22px;font-weight:800;color:#059669;'>{len(hm_emailed)}</div>
             <div style='font-size:11px;color:#64748b;'>Hiring Mgrs Emailed</div>
           </td>
@@ -597,6 +630,7 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
       <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
         <strong>Naukri Resume Re-Upload &amp; Freshness:</strong> {html.escape(naukri_refresh)}
         <br/><strong>LinkedIn Hiring Managers/Posters Followed:</strong> {int(report.get('linkedin_followed_count', 0))}
+        <br/><strong>Instahyre Recruiter LinkedIn Profiles Found:</strong> {len(instahyre_recruiters)}
       </div>
 
       <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
@@ -605,12 +639,22 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
       </div>
 
       <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
-        <h3 style='margin:0 0 8px;font-size:15px;'>2. Hiring Managers Reached Out ({len(hm_emailed)})</h3>
+        <h3 style='margin:0 0 8px;font-size:15px;'>2. Instahyre Jobs Applied ({len(instahyre_applied)})</h3>
+        <table style='width:100%;border-collapse:collapse;'>{_rows(instahyre_rows)}</table>
+      </div>
+
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
+        <h3 style='margin:0 0 8px;font-size:15px;'>3. Instahyre Recruiter LinkedIn Profiles ({len(instahyre_recruiters)})</h3>
+        <table style='width:100%;border-collapse:collapse;'>{_rows(instahyre_rec_rows)}</table>
+      </div>
+
+      <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
+        <h3 style='margin:0 0 8px;font-size:15px;'>4. Hiring Managers Reached Out ({len(hm_emailed)})</h3>
         <table style='width:100%;border-collapse:collapse;'>{_rows(hm_rows)}</table>
       </div>
 
       <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
-        <h3 style='margin:0 0 8px;font-size:15px;'>3. Strictly Matched Jobs &amp; External Links ({len(ext_links)})</h3>
+        <h3 style='margin:0 0 8px;font-size:15px;'>5. Strictly Matched Jobs &amp; External Links ({len(ext_links)})</h3>
         <table style='width:100%;border-collapse:collapse;'>{_rows(ext_rows)}</table>
       </div>
 
@@ -629,8 +673,11 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
         f"Daily Job Autopilot Report ({slot}) — {now_ist} IST\n"
         f"Naukri Refresh: {naukri_refresh}\n"
         f"Naukri Applied: {len(naukri_applied)}\n"
+        f"Instahyre Applied: {len(instahyre_applied)}\n"
+        f"Instahyre Recruiter LinkedIn Profiles: {len(instahyre_recruiters)}\n"
         f"Hiring Managers Emailed: {len(hm_emailed)}\n"
         f"External Links (0-1.5 yrs Data Engineer): {len(ext_links)}\n\n"
+        + ("Instahyre Recruiters:\n" + "\n".join(f"- {r.get('name','')} ({r.get('company','')}): {r.get('linkedin_url','')}" for r in instahyre_recruiters) + "\n\n" if instahyre_recruiters else "")
         + "External Links:\n"
         + "\n".join(f"- {e['title']} @ {e['company']} ({e['exp']}): {e['url']}" for e in ext_links)
     )
@@ -644,6 +691,8 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
     resume_pdf = _find_resume_pdf()
     warnings: list[str] = []
     naukri_applied: list[dict[str, str]] = []
+    instahyre_applied: list[dict[str, Any]] = []
+    instahyre_recruiters: list[dict[str, str]] = []
     hm_emailed: list[dict[str, str]] = []
     external_links: list[dict[str, str]] = []
     linkedin_followed_count = 0
@@ -848,6 +897,35 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
             warnings.append(f"Naukri step error: {exc}")
         finally:
             await naukri_mgr.shutdown()
+
+        # ------------------------------------------------------------------
+        # 2B. Instahyre Auto-Apply + Recruiter LinkedIn Extraction (ALL found)
+        # ------------------------------------------------------------------
+        try:
+            print("[Autopilot] Scanning & auto-applying on Instahyre (Data Engineer, 0-1.5 yrs, >=10 LPA or unlisted)...")
+            ih = await run_instahyre_scrape_and_apply(
+                role=TARGET_ROLE,
+                max_apply=12,
+                min_salary_lpa=10.0,
+                dry_run=dry_run,
+            )
+            warnings.extend(ih.get("warnings") or [])
+            instahyre_applied = list(ih.get("applied") or [])
+            instahyre_recruiters = list(ih.get("recruiters") or [])
+            for im in (ih.get("matched") or []):
+                u = str(im.get("job_url") or "")
+                if u and not _already_reported_external(u):
+                    external_links.append({
+                        "title": str(im.get("title") or ""),
+                        "company": str(im.get("company") or ""),
+                        "exp": str(im.get("experience_text") or "0-1.5 yrs"),
+                        "salary": str(im.get("salary_text") or ""),
+                        "description": "",
+                        "source": "Instahyre",
+                        "url": u,
+                    })
+        except Exception as exc:
+            warnings.append(f"Instahyre step error: {exc}")
 
         # ------------------------------------------------------------------
         # 3. LinkedIn Hiring Posts Scraper (Past 24h, Data Engineer)
@@ -1099,6 +1177,8 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
         "finished_at_ist": now_ist,
         "naukri_refresh": naukri_refresh_msg,
         "naukri_applied": naukri_applied,
+        "instahyre_applied": instahyre_applied,
+        "instahyre_recruiters": instahyre_recruiters,
         "hiring_managers_emailed": hm_emailed,
         "linkedin_followed_count": linkedin_followed_count,
         "external_links": dedup_ext[:40],
@@ -1110,8 +1190,8 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
     report_file.write_text(html_report, encoding="utf-8")
 
     subject = (
-        f"[Job Autopilot {slot}] {len(naukri_applied)} Naukri Applied | "
-        f"{len(hm_emailed)} HMs | {len(dedup_ext)} External Links — {now_ist}"
+        f"[Job Autopilot {slot}] {len(naukri_applied)} Naukri + {len(instahyre_applied)} Instahyre Applied | "
+        f"{len(instahyre_recruiters)} Recruiters | {len(hm_emailed)} HMs | {len(dedup_ext)} External Links — {now_ist}"
     )
     if not dry_run:
         ok, msg = _send_gmail_smtp(

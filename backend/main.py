@@ -71,6 +71,7 @@ from external_applier import (
     detect_ats_platform,
     run_external_application,
 )
+from instahyre_automator import InstahyreBrowserManager, run_instahyre_scrape_and_apply
 from fresh_jobs_scraper import list_fresh_job_sources, run_fresh_jobs_scan
 from storage import (
     append_log,
@@ -169,6 +170,7 @@ browser_manager = BrowserManager()
 workday_browser_manager = WorkdayBrowserManager()
 naukri_browser_manager = NaukriBrowserManager()
 external_browser_manager = ExternalBrowserManager()
+instahyre_browser_manager = InstahyreBrowserManager()
 active_jobs: dict[str, ActiveJob] = {}
 current_job_id: Optional[str] = None
 active_workday_jobs: dict[str, "ActiveWorkdayJob"] = {}
@@ -237,6 +239,7 @@ async def lifespan(_app: FastAPI):
         await workday_browser_manager.shutdown()
         await naukri_browser_manager.shutdown()
         await external_browser_manager.shutdown()
+        await instahyre_browser_manager.shutdown()
 
 
 app = FastAPI(
@@ -2280,8 +2283,58 @@ async def trigger_digest_run(request: Request) -> dict[str, Any]:
         "started": True,
         "running": True,
         "pid": _digest_proc.pid,
-        "message": f"Scanning past {hours}h for '{role}' + {min_managers}+ hiring managers. Email will arrive at padavalasai851@gmail.com shortly!",
+        "message": f"Scanning past {hours}h for '{role}' + all discovered hiring managers (min {min_managers}, no cap). Email will arrive at padavalasai851@gmail.com shortly!",
     }
+
+
+# ---------------------------------------------------------------------------
+# Instahyre Session, Login & Manual Run Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/api/instahyre/session")
+async def get_instahyre_session() -> dict[str, Any]:
+    return instahyre_browser_manager.get_status()
+
+
+@app.post("/api/instahyre/login")
+async def open_instahyre_login() -> dict[str, Any]:
+    try:
+        status = await instahyre_browser_manager.open_login()
+        return {
+            "opened": True,
+            "status": status,
+            "message": (
+                "Instahyre browser opened. Sign in manually once; your session is saved automatically."
+                if not status.get("logged_in")
+                else "Instahyre session is already connected."
+            ),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to open Instahyre browser: {exc}") from exc
+
+
+@app.post("/api/instahyre/run")
+async def run_instahyre_now(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    role = str(body.get("role") or "Data Engineer").strip() or "Data Engineer"
+    max_apply = max(1, min(30, int(body.get("max_apply") or 12)))
+    min_salary_lpa = float(body.get("min_salary_lpa") if body.get("min_salary_lpa") is not None else 10.0)
+    dry_run = bool(body.get("dry_run", False))
+    try:
+        # Shutdown idle login browser so persistent session lock isn't held by two contexts
+        await instahyre_browser_manager.shutdown()
+        result = await run_instahyre_scrape_and_apply(
+            role=role,
+            max_apply=max_apply,
+            min_salary_lpa=min_salary_lpa,
+            dry_run=dry_run,
+        )
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Instahyre run failed: {exc}") from exc
 
 
 if __name__ == "__main__":

@@ -330,7 +330,8 @@ async def _find_hiring_managers_on_linkedin(
     seed_managers: list[dict[str, str]],
 ) -> tuple[list[dict[str, str]], list[str]]:
     """
-    Finds >= min_managers NEW relevant Hiring Managers / Recruiters LinkedIn profile URLs.
+    Finds ALL new relevant Hiring Managers / Recruiters LinkedIn profile URLs (no 10-profile cap!).
+    Uses min_managers only as a minimum target, never an upper limit.
     Skips everyone already sent in previous digests! READ-ONLY — NEVER clicks Connect or Follow!
     """
     warnings: list[str] = []
@@ -358,80 +359,78 @@ async def _find_hiring_managers_on_linkedin(
     for m in seed_managers:
         _add(m.get("linkedin_url", ""), m.get("name", ""), m.get("headline", ""), m.get("tag", "Job Hiring Team"))
 
-    if len(found) < min_managers:
-        queries: list[tuple[str, str]] = []
-        for co in target_companies[:5]:
-            c = _clean_company(co)
-            if c:
-                queries.append((f"{c} {role} hiring manager", f"{c} Hiring Mgr"))
-                queries.append((f"{c} technical recruiter", f"{c} Recruiter"))
-        queries.extend([
-            (f"startup {role} hiring India", "Startup Hiring Mgr"),
-            (f"founding {role} hiring India", "Startup Leader"),
-            (f"{role} hiring manager startup India", "Small-Org Hiring Mgr"),
-            (f"data engineering lead startup India", "Small-Org Tech Lead"),
-            (f"{role} hiring manager India", "Hiring Manager"),
-            (f"{role} technical recruiter India", "Tech Recruiter"),
-            (f"talent acquisition {role} India", "Talent Acquisition"),
-        ])
+    # Always run LinkedIn manager searches to gather ALL un-sent relevant profiles (no 10-profile cap!)
+    queries: list[tuple[str, str]] = []
+    for co in target_companies[:8]:
+        c = _clean_company(co)
+        if c:
+            queries.append((f"{c} {role} hiring manager", f"{c} Hiring Mgr"))
+            queries.append((f"{c} technical recruiter", f"{c} Recruiter"))
+    queries.extend([
+        (f"startup {role} hiring India", "Startup Hiring Mgr"),
+        (f"founding {role} hiring India", "Startup Leader"),
+        (f"{role} hiring manager startup India", "Small-Org Hiring Mgr"),
+        (f"data engineering lead startup India", "Small-Org Tech Lead"),
+        (f"{role} hiring manager India", "Hiring Manager"),
+        (f"{role} technical recruiter India", "Tech Recruiter"),
+        (f"talent acquisition {role} India", "Talent Acquisition"),
+    ])
 
-        mgr = BrowserManager()
-        try:
-            ctx = await mgr.ensure_context()
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    mgr = BrowserManager()
+    try:
+        ctx = await mgr.ensure_context()
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
 
-            for q, tag in queries:
-                if len(found) >= max(min_managers, 12):
-                    break
-                search_url = f"https://www.linkedin.com/search/results/people/?keywords={urllib.parse.quote(q)}&origin=GLOBAL_SEARCH_HEADER"
-                try:
-                    await page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
-                    await asyncio.sleep(random.uniform(2.5, 4.0))
-                except Exception:
-                    continue
+        for q, tag in queries:
+            search_url = f"https://www.linkedin.com/search/results/people/?keywords={urllib.parse.quote(q)}&origin=GLOBAL_SEARCH_HEADER"
+            try:
+                await page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+                await asyncio.sleep(random.uniform(2.5, 4.0))
+            except Exception:
+                continue
 
-                cur = (page.url or "").lower()
-                if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
-                    warnings.append("LinkedIn login/checkpoint required during Hiring Manager search — supplemented from saved DB profiles.")
-                    break
+            cur = (page.url or "").lower()
+            if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
+                warnings.append("LinkedIn login/checkpoint required during Hiring Manager search — supplemented from saved DB profiles.")
+                break
 
-                with suppress(Exception):
-                    await page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.65)")
-                    await asyncio.sleep(1.0)
+            with suppress(Exception):
+                await page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.65)")
+                await asyncio.sleep(1.0)
 
-                cards = await page.evaluate(
-                    """() => {
-                        const out = [];
-                        const links = Array.from(document.querySelectorAll('a[href*="/in/"]'));
-                        const seen = new Set();
-                        for (const a of links) {
-                            const href = (a.getAttribute('href') || '').split('?')[0];
-                            if (!href.includes('/in/') || seen.has(href)) continue;
-                            const card = a.closest('li, div.entity-result, div[data-chameleon-result-urn]');
-                            if (!card) continue;
-                            const rawText = (card.innerText || '').trim().split('\\n').map(s => s.trim()).filter(Boolean);
-                            if (rawText.length === 0) continue;
-                            const name = rawText[0].replace(/\\s*•.*$/, '').slice(0, 70);
-                            if (!name || name.toLowerCase().includes('linkedin member')) continue;
-                            const headline = rawText.find((line, idx) => idx > 0 && line.length > 10 && !/^\\d/.test(line) && !line.toLowerCase().includes('mutual connection')) || '';
-                            seen.add(href);
-                            out.push({ url: href.startsWith('http') ? href : 'https://www.linkedin.com' + href, name, headline });
-                            if (out.length >= 10) break;
-                        }
-                        return out;
-                    }"""
-                )
-                for c in (cards or []):
-                    hl = str(c.get("headline") or "")
-                    # Favor genuine hiring managers / recruiters / data leaders
-                    _add(str(c.get("url") or ""), str(c.get("name") or ""), hl, tag)
-        except Exception as exc:
-            warnings.append(f"LinkedIn manager search note: {exc}")
-        finally:
-            await mgr.shutdown()
+            cards = await page.evaluate(
+                """() => {
+                    const out = [];
+                    const links = Array.from(document.querySelectorAll('a[href*="/in/"]'));
+                    const seen = new Set();
+                    for (const a of links) {
+                        const href = (a.getAttribute('href') || '').split('?')[0];
+                        if (!href.includes('/in/') || seen.has(href)) continue;
+                        const card = a.closest('li, div.entity-result, div[data-chameleon-result-urn]');
+                        if (!card) continue;
+                        const rawText = (card.innerText || '').trim().split('\\n').map(s => s.trim()).filter(Boolean);
+                        if (rawText.length === 0) continue;
+                        const name = rawText[0].replace(/\\s*•.*$/, '').slice(0, 70);
+                        if (!name || name.toLowerCase().includes('linkedin member')) continue;
+                        const headline = rawText.find((line, idx) => idx > 0 && line.length > 10 && !/^\\d/.test(line) && !line.toLowerCase().includes('mutual connection')) || '';
+                        seen.add(href);
+                        out.push({ url: href.startsWith('http') ? href : 'https://www.linkedin.com' + href, name, headline });
+                        if (out.length >= 30) break;
+                    }
+                    return out;
+                }"""
+            )
+            for c in (cards or []):
+                hl = str(c.get("headline") or "")
+                # Favor genuine hiring managers / recruiters / data leaders
+                _add(str(c.get("url") or ""), str(c.get("name") or ""), hl, tag)
+    except Exception as exc:
+        warnings.append(f"LinkedIn manager search note: {exc}")
+    finally:
+        await mgr.shutdown()
 
-    # Guarantee >= min_managers from saved DB hiring team / DE hiring posters if live search came up short
-    if len(found) < min_managers and DB_PATH.exists():
+    # Also include ALL un-sent saved DB hiring team / DE hiring posters (no 10-profile cap!)
+    if DB_PATH.exists():
         with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
             conn.row_factory = sqlite3.Row
             for row in conn.execute(
@@ -448,11 +447,9 @@ async def _find_hiring_managers_on_linkedin(
                 SELECT author_name, author_url, role_title, post_text
                 FROM post_results
                 WHERE author_url LIKE '%linkedin.com/in/%' AND is_hiring = 1
-                ORDER BY checked_at DESC LIMIT 80
+                ORDER BY checked_at DESC LIMIT 200
                 """
             ).fetchall():
-                if len(found) >= min_managers:
-                    break
                 blob = f"{row['role_title'] or ''} {row['post_text'] or ''}".lower()
                 if "data" in blob or "etl" in blob or "pyspark" in blob:
                     n = str(row["author_name"] or "")
@@ -460,7 +457,7 @@ async def _find_hiring_managers_on_linkedin(
                         n = ""
                     _add(str(row["author_url"] or ""), n, str(row["role_title"] or "Data Engineer Hiring Post"), "Recent DE Hiring Poster")
 
-    return found[:max(min_managers, 15)], warnings
+    return found, warnings
 
 
 def _fetch_external_jd_text(url: str) -> str:
@@ -791,7 +788,7 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Find matching jobs in a custom time window + 10+ hiring managers LinkedIn URLs and email report")
+    parser = argparse.ArgumentParser(description="Find matching jobs in a custom time window + all discovered hiring managers LinkedIn URLs (no cap) and email report")
     parser.add_argument("--role", default="Data Engineer")
     parser.add_argument("--hours", type=int, default=24)
     parser.add_argument("--min-managers", type=int, default=10)
