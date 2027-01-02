@@ -1,10 +1,13 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { getLinkedInScraperBaseUrl, getScraperAuthHeaders } from "@/lib/linkedin-scraper";
+import { requireOwner } from "@/lib/require-owner";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const owner = await requireOwner(request);
+  if ("response" in owner) return owner.response;
   const baseUrl = getLinkedInScraperBaseUrl();
   try {
     const response = await fetch(`${baseUrl}/api/session/status`, {

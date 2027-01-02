@@ -10,6 +10,7 @@ import {
   type MatchedJobResult,
 } from "@/app/linkedin-contacts/job-scanner-panel";
 import { loadRecipients, saveRecipients } from "@/lib/outreach";
+import { isOwnerEmail } from "@/lib/owner-access";
 
 type RunMode = "people" | "posts" | "jobs";
 type RunStatus = "idle" | "running" | "paused_login" | "completed" | "stopped" | "error";
@@ -178,6 +179,7 @@ function linkedInSlug(url: string) {
 }
 
 export default function LinkedInContactsPage() {
+  const [ownerState, setOwnerState] = useState<"checking" | "owner" | "denied">("checking");
   const [session, setSession] = useState<SessionStatus | null>(null);
   const [openingLogin, setOpeningLogin] = useState(false);
 
@@ -588,6 +590,23 @@ export default function LinkedInContactsPage() {
   }, [attachStream]);
 
   useEffect(() => {
+    let active = true;
+    fetch("/api/status", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { connected?: boolean; email?: string } | null) => {
+        if (!active) return;
+        setOwnerState(d?.connected && isOwnerEmail(d.email) ? "owner" : "denied");
+      })
+      .catch(() => {
+        if (active) setOwnerState("denied");
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (ownerState !== "owner") return;
     syncRecipientSet();
     void refreshSession();
     void refreshRuns(true);
@@ -595,9 +614,10 @@ export default function LinkedInContactsPage() {
     void refreshSavedJobs();
     void refreshVisitedLinks();
     return () => closeStream();
-  }, [closeStream, refreshRuns, refreshSavedJobs, refreshSavedPosts, refreshSession, refreshVisitedLinks, syncRecipientSet]);
+  }, [closeStream, ownerState, refreshRuns, refreshSavedJobs, refreshSavedPosts, refreshSession, refreshVisitedLinks, syncRecipientSet]);
 
   useEffect(() => {
+    if (ownerState !== "owner") return;
     if (!session?.browser_open && jobStatus !== "paused_login") return;
     const timer = window.setInterval(() => {
       void refreshSession();
@@ -1151,6 +1171,64 @@ export default function LinkedInContactsPage() {
         : session.status === "unknown"
           ? "Session Found"
           : "Not Logged In";
+
+  if (ownerState !== "owner") {
+    return (
+      <main className="app-shell">
+        <div className="background-glow background-glow-one" aria-hidden="true" />
+        <div className="background-glow background-glow-two" aria-hidden="true" />
+        <div className="workspace">
+          <header className="topbar">
+            <Link className="brand-lockup" href="/" aria-label="Smart Gmail Sender home">
+              <span className="brand-mark" aria-hidden="true">M</span>
+              <span className="brand-copy">
+                <strong>Smart Mail</strong>
+                <span>GMAIL WORKSPACE</span>
+              </span>
+            </Link>
+            <WorkspaceNav />
+          </header>
+          <section
+            style={{
+              maxWidth: 540,
+              margin: "64px auto",
+              padding: "28px 32px",
+              borderRadius: 18,
+              background: "rgba(255,255,255,0.88)",
+              border: "1px solid rgba(148,163,184,0.35)",
+              textAlign: "center",
+            }}
+          >
+            <h1 style={{ fontSize: 20, margin: "0 0 8px", color: "#0f172a" }}>
+              {ownerState === "checking" ? "Checking access..." : "Private Owner Tool"}
+            </h1>
+            <p style={{ fontSize: 13.5, color: "#475569", margin: "0 0 18px" }}>
+              {ownerState === "checking"
+                ? "Verifying your signed-in Gmail account."
+                : "LinkedIn Finder is visible only to the workspace owner. Sign in with the owner Gmail account to access this page."}
+            </p>
+            <Link
+              href="/"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                height: 38,
+                padding: "0 18px",
+                borderRadius: 10,
+                background: "linear-gradient(135deg,#4f46e5,#0284c7)",
+                color: "#fff",
+                fontWeight: 700,
+                fontSize: 13,
+                textDecoration: "none",
+              }}
+            >
+              Back to Outreach
+            </Link>
+          </section>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <main className="app-shell">

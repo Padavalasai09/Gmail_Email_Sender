@@ -2,11 +2,13 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { isOwnerEmail } from "@/lib/owner-access";
 
 type NavItem = {
   href: string;
   label: string;
+  ownerOnly?: boolean;
   icon: JSX.Element;
 };
 
@@ -32,6 +34,7 @@ const NAV_ITEMS: NavItem[] = [
   {
     href: "/linkedin-contacts",
     label: "LinkedIn Finder",
+    ownerOnly: true,
     icon: (
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path d="M10.5 3a7.5 7.5 0 0 1 6 12l4.2 4.3a1 1 0 0 1-1.4 1.4l-4.3-4.2a7.5 7.5 0 1 1-4.5-13.5Zm0 2a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z" />
@@ -76,18 +79,44 @@ const NAV_ITEMS: NavItem[] = [
   },
 ];
 
+let cachedIsOwner: boolean | null = null;
+
 export default function WorkspaceNav() {
   const pathname = usePathname();
   const navRef = useRef<HTMLElement | null>(null);
   const linkRefs = useRef<Record<string, HTMLAnchorElement | null>>({});
+  const [isOwner, setIsOwner] = useState<boolean>(cachedIsOwner ?? false);
   const [indicator, setIndicator] = useState<{ left: number; width: number; ready: boolean }>({
     left: 0,
     width: 0,
     ready: false,
   });
 
+  useEffect(() => {
+    let active = true;
+    fetch("/api/status", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { connected?: boolean; email?: string } | null) => {
+        const next = Boolean(d?.connected && isOwnerEmail(d.email));
+        cachedIsOwner = next;
+        if (active) setIsOwner(next);
+      })
+      .catch(() => {
+        cachedIsOwner = false;
+        if (active) setIsOwner(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const visibleItems = useMemo(
+    () => NAV_ITEMS.filter((item) => !item.ownerOnly || isOwner),
+    [isOwner],
+  );
+
   const activeHref =
-    NAV_ITEMS.find((item) =>
+    visibleItems.find((item) =>
       item.href === "/" ? pathname === "/" : pathname.startsWith(item.href),
     )?.href ?? "/";
 
@@ -106,7 +135,7 @@ export default function WorkspaceNav() {
 
   useLayoutEffect(() => {
     measure();
-  }, [measure]);
+  }, [measure, isOwner]);
 
   useEffect(() => {
     window.addEventListener("resize", measure);
@@ -127,7 +156,7 @@ export default function WorkspaceNav() {
         }}
         aria-hidden="true"
       />
-      {NAV_ITEMS.map((item) => {
+      {visibleItems.map((item) => {
         const isActive = item.href === activeHref;
         return (
           <Link

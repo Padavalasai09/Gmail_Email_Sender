@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getGoogleAccountEmail } from "@/lib/google-session";
+import { isOwnerEmail } from "@/lib/owner-access";
 import {
   getOutreachContactsUrl,
   getSupabaseConfig,
@@ -10,14 +11,14 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: NextRequest) {
-  const supabase = getSupabaseConfig();
-  if (!supabase) {
-    return NextResponse.json({ checked: false, contacted: [] });
+  const account = await getGoogleAccountEmail(request);
+  if ("response" in account) return account.response;
+  if (!isOwnerEmail(account.email)) {
+    return NextResponse.json({ error: "Owner access required." }, { status: 403 });
   }
 
-  const account = await getGoogleAccountEmail(request);
-  if ("response" in account) {
-    // Gracefully skip repeat-contact lookup if Gmail isn't connected yet.
+  const supabase = getSupabaseConfig();
+  if (!supabase) {
     return NextResponse.json({ checked: false, contacted: [] });
   }
 
