@@ -190,6 +190,17 @@ export default function Home() {
     external_links?: number;
   } | null>(null);
   const [autopilotMsg, setAutopilotMsg] = useState("");
+  const [digestHours, setDigestHours] = useState(24);
+  const [digestRole, setDigestRole] = useState("Data Engineer");
+  const [digestMinManagers, setDigestMinManagers] = useState(10);
+  const [digestRunning, setDigestRunning] = useState(false);
+  const [digestStarting, setDigestStarting] = useState(false);
+  const [digestMsg, setDigestMsg] = useState("");
+  const [digestLast, setDigestLast] = useState<{
+    hours?: number;
+    jobs_count?: number;
+    managers_count?: number;
+  } | null>(null);
 
   useEffect(() => {
     setRecipients(loadRecipients());
@@ -200,19 +211,35 @@ export default function Home() {
     let active = true;
     async function pollAutopilot() {
       try {
-        const res = await fetch("/api/autopilot/status", { cache: "no-store" });
-        if (!res.ok || !active) return;
-        const data = (await res.json()) as {
-          running?: boolean;
-          last_run?: {
-            finished_at_ist?: string;
-            naukri_applied?: number;
-            hiring_managers_emailed?: number;
-            external_links?: number;
-          } | null;
-        };
-        setAutopilotRunning(Boolean(data.running));
-        if (data.last_run) setAutopilotLastRun(data.last_run);
+        const [res, dRes] = await Promise.all([
+          fetch("/api/autopilot/status", { cache: "no-store" }),
+          fetch("/api/autopilot/digest/status", { cache: "no-store" }),
+        ]);
+        if (res.ok && active) {
+          const data = (await res.json()) as {
+            running?: boolean;
+            last_run?: {
+              finished_at_ist?: string;
+              naukri_applied?: number;
+              hiring_managers_emailed?: number;
+              external_links?: number;
+            } | null;
+          };
+          setAutopilotRunning(Boolean(data.running));
+          if (data.last_run) setAutopilotLastRun(data.last_run);
+        }
+        if (dRes.ok && active) {
+          const dData = (await dRes.json()) as {
+            running?: boolean;
+            last_digest?: {
+              hours?: number;
+              jobs_count?: number;
+              managers_count?: number;
+            } | null;
+          };
+          setDigestRunning(Boolean(dData.running));
+          if (dData.last_digest) setDigestLast(dData.last_digest);
+        }
       } catch {}
     }
     void pollAutopilot();
@@ -222,6 +249,30 @@ export default function Home() {
       window.clearInterval(t);
     };
   }, []);
+
+  async function handleRunDigest() {
+    setDigestStarting(true);
+    setDigestMsg("");
+    try {
+      const res = await fetch("/api/autopilot/digest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          hours: Math.max(1, Math.min(720, Number(digestHours) || 24)),
+          role: digestRole.trim() || "Data Engineer",
+          min_managers: Math.max(10, Math.min(30, Number(digestMinManagers) || 10)),
+        }),
+      });
+      const data = (await res.json()) as { started?: boolean; running?: boolean; message?: string; error?: string };
+      if (!res.ok) throw new Error(data.error || data.message || "Could not start digest scan.");
+      setDigestRunning(Boolean(data.running));
+      setDigestMsg(data.message || "Digest scan started!");
+    } catch (err) {
+      setDigestMsg(err instanceof Error ? err.message : "Could not trigger digest scan.");
+    } finally {
+      setDigestStarting(false);
+    }
+  }
 
   async function handleRunAutopilot() {
     setAutopilotStarting(true);
@@ -1004,6 +1055,115 @@ export default function Home() {
                 {autopilotMsg}
               </p>
             )}
+
+            <div
+              style={{
+                marginTop: 14,
+                padding: "12px 14px",
+                borderRadius: 14,
+                background: "rgba(255,255,255,0.78)",
+                border: "1px solid rgba(99,102,241,0.22)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                maxWidth: 620,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <strong style={{ fontSize: 12.5, color: "#1e1b4b" }}>
+                  Custom Check: Jobs + 10+ Hiring Managers (Email Only — No Auto-Connect)
+                </strong>
+                {digestLast && (
+                  <span style={{ fontSize: 11, fontWeight: 600, color: "#475569" }}>
+                    Last ({digestLast.hours}h): {digestLast.jobs_count ?? 0} jobs &middot; {digestLast.managers_count ?? 0} managers
+                  </span>
+                )}
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <input
+                  type="text"
+                  value={digestRole}
+                  onChange={(e) => setDigestRole(e.target.value)}
+                  placeholder="Role (e.g., Data Engineer)"
+                  style={{ height: 34, width: 155, padding: "0 10px", borderRadius: 9, border: "1px solid #cbd5e1", fontSize: 12.5, background: "#fff", color: "#0f172a" }}
+                />
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, fontWeight: 600, color: "#334155" }}>
+                  Past
+                  <input
+                    type="number"
+                    min={1}
+                    max={720}
+                    value={digestHours}
+                    onChange={(e) => setDigestHours(Math.max(1, Number(e.target.value) || 24))}
+                    style={{ height: 34, width: 64, padding: "0 8px", borderRadius: 9, border: "1px solid #cbd5e1", fontSize: 12.5, background: "#fff", color: "#0f172a" }}
+                  />
+                  hrs
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, fontWeight: 600, color: "#334155" }}>
+                  Min HMs
+                  <input
+                    type="number"
+                    min={10}
+                    max={30}
+                    value={digestMinManagers}
+                    onChange={(e) => setDigestMinManagers(Math.max(10, Number(e.target.value) || 10))}
+                    style={{ height: 34, width: 58, padding: "0 8px", borderRadius: 9, border: "1px solid #cbd5e1", fontSize: 12.5, background: "#fff", color: "#0f172a" }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void handleRunDigest()}
+                  disabled={digestStarting || digestRunning}
+                  style={{
+                    height: 34,
+                    padding: "0 14px",
+                    borderRadius: 9,
+                    border: 0,
+                    cursor: digestStarting || digestRunning ? "not-allowed" : "pointer",
+                    fontSize: 12.5,
+                    fontWeight: 700,
+                    color: "#fff",
+                    background: "linear-gradient(135deg,#0284c7,#4f46e5)",
+                  }}
+                >
+                  {digestRunning ? "Scanning & Emailing..." : digestStarting ? "Starting..." : "Check & Email Links + HMs"}
+                </button>
+              </div>
+              <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                {[
+                  { label: "2h", val: 2 },
+                  { label: "6h", val: 6 },
+                  { label: "12h", val: 12 },
+                  { label: "24h", val: 24 },
+                  { label: "3d", val: 72 },
+                  { label: "7d", val: 168 },
+                ].map((opt) => (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    onClick={() => setDigestHours(opt.val)}
+                    style={{
+                      height: 24,
+                      padding: "0 9px",
+                      borderRadius: 999,
+                      border: digestHours === opt.val ? "1px solid #4f46e5" : "1px solid #cbd5e1",
+                      background: digestHours === opt.val ? "#eef2ff" : "#fff",
+                      color: digestHours === opt.val ? "#3730a3" : "#475569",
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {digestMsg && (
+                <p style={{ margin: 0, fontSize: 12, fontWeight: 600, color: "#0369a1" }}>
+                  {digestMsg}
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="hero-art" aria-hidden="true">

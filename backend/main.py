@@ -2229,6 +2229,61 @@ async def trigger_autopilot_run() -> dict[str, Any]:
     }
 
 
+_digest_proc: Optional[Any] = None
+
+
+@app.get("/api/autopilot/digest/status")
+async def get_digest_status() -> dict[str, Any]:
+    global _digest_proc
+    running = _digest_proc is not None and _digest_proc.poll() is None
+    last_digest: Optional[dict[str, Any]] = None
+    try:
+        import sqlite3
+        db_file = Path(__file__).resolve().parent / "data" / "runs.db"
+        if db_file.exists():
+            with sqlite3.connect(db_file, timeout=10.0) as conn:
+                row = conn.execute(
+                    "SELECT payload_json FROM digest_runs ORDER BY created_at DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    last_digest = json.loads(row[0] or "{}")
+    except Exception:
+        pass
+    return {"running": running, "last_digest": last_digest}
+
+
+@app.post("/api/autopilot/digest")
+async def trigger_digest_run(request: Request) -> dict[str, Any]:
+    import subprocess
+    global _digest_proc
+    if _digest_proc is not None and _digest_proc.poll() is None:
+        return {"started": False, "running": True, "message": "Digest scan is already running."}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    hours = max(1, min(720, int(body.get("hours") or 24)))
+    min_managers = max(10, min(30, int(body.get("min_managers") or 10)))
+    role = str(body.get("role") or "Data Engineer").strip() or "Data Engineer"
+    script_path = Path(__file__).resolve().parent / "job_hm_digest.py"
+    _digest_proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(script_path),
+            "--role", role,
+            "--hours", str(hours),
+            "--min-managers", str(min_managers),
+        ],
+        cwd=str(Path(__file__).resolve().parent.parent),
+    )
+    return {
+        "started": True,
+        "running": True,
+        "pid": _digest_proc.pid,
+        "message": f"Scanning past {hours}h for '{role}' + {min_managers}+ hiring managers. Email will arrive at padavalasai851@gmail.com shortly!",
+    }
+
+
 if __name__ == "__main__":
     import uvicorn
 
