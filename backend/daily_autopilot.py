@@ -45,8 +45,11 @@ from naukri_automator import (  # noqa: E402
 from scale_careers_scraper import scrape_scale_org_careers  # noqa: E402
 from priority_portals_scraper import PRIORITY_PORTALS, scrape_priority_portals  # noqa: E402
 from linkedin_safety import get_linkedin_cooldown_reason, trigger_linkedin_cooldown  # noqa: E402
-from instahyre_automator import run_instahyre_scrape_and_apply  # noqa: E402
-from scraper import BrowserManager, run_linkedin_job_scrape  # noqa: E402
+from instahyre_automator import (  # noqa: E402
+    _load_pending_instahyre_recruiters,
+    run_instahyre_scrape_and_apply,
+)
+from scraper import BrowserManager  # noqa: E402
 from storage import (  # noqa: E402
     init_db,
     list_applied_naukri_job_ids,
@@ -66,6 +69,7 @@ USER_PHONE = "+91 8519960659"
 MAX_EXP_MIN_ALLOWED = 1.5   # Reject roles whose MINIMUM experience > 1.5 yrs (e.g. 2+, 3-5, 5-8)
 MAX_HIRING_EMAILS_PER_RUN = 10
 MAX_NAUKRI_APPLY_PER_RUN = 10
+MAX_LINKEDIN_HIRING_PEOPLE_PER_RUN = 25   # Hard cap: never collect >25 hiring people from LinkedIn per run
 CLOUD_SCAN_URL = "https://gmail-email-sender-six.vercel.app/api/fresh-jobs/scan"
 
 
@@ -647,7 +651,8 @@ def _build_report_html(report: dict[str, Any]) -> tuple[str, str]:
       </div>
 
       <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-bottom:14px;'>
-        <h3 style='margin:0 0 8px;font-size:15px;'>3. Instahyre Recruiter LinkedIn Profiles ({len(instahyre_recruiters)})</h3>
+        <h3 style='margin:0 0 8px;font-size:15px;'>3. Hiring Managers &amp; Recruiters LinkedIn Profiles ({len(instahyre_recruiters)} / max 25)</h3>
+        <p style='margin:0 0 8px;font-size:11.5px;color:#64748b;'>Collected from LinkedIn ONLY for jobs found on Instahyre &amp; other portals (no LinkedIn job scraping, safe 9&ndash;15s delays).</p>
         <table style='width:100%;border-collapse:collapse;'>{_rows(instahyre_rec_rows)}</table>
       </div>
 
@@ -902,115 +907,7 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
             await naukri_mgr.shutdown()
 
         # ------------------------------------------------------------------
-        # 2B. LinkedIn — STRICT MAX 10 JOBS TOTAL (extra-careful anti-bot pace!)
-        #     Phase A: Under 10 applicants first (up to 6 jobs)
-        #     Phase B: Fill remaining budget up to 10 total recent jobs
-        #     (NO hiring posts scan, NO auto-follow!)
-        # ------------------------------------------------------------------
-        li_cooldown = get_linkedin_cooldown_reason()
-        if li_cooldown:
-            print(f"[Autopilot] Skipping LinkedIn Jobs: {li_cooldown}")
-            warnings.append(li_cooldown)
-        else:
-            li_mgr = BrowserManager()
-            seen_li_urls: set[str] = set()
-            li_hit_wall = False
-            try:
-                async def _run_li_phase(label: str, limit: int, under_10: bool) -> None:
-                    nonlocal li_hit_wall
-                    if limit <= 0 or li_hit_wall or get_linkedin_cooldown_reason():
-                        return
-                    print(f"[Autopilot] LinkedIn {label} (max {limit} jobs, 8-14s human delay)...")
-                    j_stop = asyncio.Event()
-                    j_resume = asyncio.Event()
-
-                    async def _lj_log(lvl: str, msg: str) -> None:
-                        print(f"[LinkedInJobs:{lvl}] {msg}")
-                        if lvl == "warn" and any(k in msg.lower() for k in ("login", "checkpoint", "authwall", "rate", "unusual activity", "restricted")):
-                            nonlocal li_hit_wall
-                            li_hit_wall = True
-                            trigger_linkedin_cooldown(msg, hours=12.0)
-                            warnings.append(f"LinkedIn Jobs paused (12h cooldown): {msg}")
-                            j_stop.set()
-
-                    async def _lj_noop(*_args: Any) -> None:
-                        return None
-
-                    async def _lj_job(job: Any) -> None:
-                        j_title = str(getattr(job, "title", "") or "")
-                        j_co = str(getattr(job, "company", "") or "")
-                        j_exp = str(getattr(job, "experience_required", "") or "")
-                        j_desc = str(getattr(job, "description", "") or "")
-                        j_url = str(getattr(job, "apply_url", "") or getattr(job, "linkedin_job_url", "") or "")
-                        if j_url and j_url.lower() not in seen_li_urls:
-                            seen_li_urls.add(j_url.lower())
-                            if not _already_reported_external(j_url):
-                                external_links.append({
-                                    "title": j_title,
-                                    "company": j_co,
-                                    "exp": j_exp or "Check full JD via AI",
-                                    "salary": "",
-                                    "description": j_desc,
-                                    "source": label,
-                                    "url": j_url,
-                                })
-
-                    async def _lj_login(msg: str) -> None:
-                        nonlocal li_hit_wall
-                        li_hit_wall = True
-                        trigger_linkedin_cooldown(msg, hours=12.0)
-                        warnings.append(f"LinkedIn Jobs login needed (12h safety cooldown started): {msg}")
-                        j_stop.set()
-
-                    await run_linkedin_job_scrape(
-                        browser_manager=li_mgr,
-                        query=TARGET_ROLE,
-                        max_jobs=limit,
-                        location="India",
-                        company="",
-                        date_posted="past-24h",
-                        experience_levels=["entry-level", "associate"],
-                        job_types=["full-time"],
-                        workplace_types=[],
-                        easy_apply_only=False,
-                        under_10_applicants=under_10,
-                        sort_by="DD",
-                        candidate_years=1.5,
-                        candidate_skills=["Python", "SQL", "PySpark", "Databricks", "Azure Data Factory", "ETL/ELT"],
-                        resume_text="",
-                        experience_filter_mode="exclude-over",
-                        strict_title_match=True,
-                        small_orgs_priority=True,
-                        small_orgs_only=False,
-                        min_match_score=0,
-                        min_delay=8.0,
-                        max_delay=14.0,
-                        stop_event=j_stop,
-                        resume_event=j_resume,
-                        on_log=_lj_log,
-                        on_progress=_lj_noop,
-                        on_job_result=_lj_job,
-                        on_login_required=_lj_login,
-                    )
-
-                # Phase A: Under 10 applicants first (highest shortlist chance)
-                await _run_li_phase("LinkedIn Jobs (<10 Applicants)", limit=6, under_10=True)
-
-                # Human cooldown break before second LinkedIn search
-                remaining_li = 10 - len(seen_li_urls)
-                if remaining_li > 0 and not li_hit_wall and not get_linkedin_cooldown_reason():
-                    pause_s = random.uniform(12.0, 18.0)
-                    print(f"[Autopilot] Cooling down {pause_s:.1f}s before fetching {remaining_li} more LinkedIn job(s)...")
-                    await asyncio.sleep(pause_s)
-                    await _run_li_phase("LinkedIn Jobs", limit=remaining_li, under_10=False)
-            except Exception as exc:
-                warnings.append(f"LinkedIn Jobs error: {exc}")
-            finally:
-                await li_mgr.shutdown()
-
-        # ------------------------------------------------------------------
-        # 3. Instahyre Auto-Apply + Recruiter LinkedIn Lookup (ALL recruiters,
-        #    careful 8-13s delays, 1 query/recruiter, max 6 LinkedIn lookups/run)
+        # 2B. Instahyre Auto-Apply (LinkedIn lookup happens ONCE in unified Step 3!)
         # ------------------------------------------------------------------
         try:
             print("[Autopilot] Scanning & auto-applying on Instahyre (Data Engineer, 0-1.5 yrs, >=10 LPA or unlisted)...")
@@ -1019,6 +916,7 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                 max_apply=12,
                 min_salary_lpa=10.0,
                 dry_run=dry_run,
+                lookup_linkedin=False,
             )
             warnings.extend(ih.get("warnings") or [])
             instahyre_applied = list(ih.get("applied") or [])
@@ -1037,6 +935,180 @@ async def _run_autopilot(slot: str, dry_run: bool, skip_browser: bool) -> dict[s
                     })
         except Exception as exc:
             warnings.append(f"Instahyre step error: {exc}")
+
+        # ------------------------------------------------------------------
+        # 3. LinkedIn — STRICTLY HIRING MANAGERS / RECRUITERS ONLY!
+        #    (NO LinkedIn job scraping, NO posts scan, NO auto-follow!)
+        #    Covers Instahyre recruiters + hiring managers for non-LinkedIn jobs.
+        #    Hard cap: MAX 25 hiring people per run, careful 9-15s human delay.
+        # ------------------------------------------------------------------
+        if not dry_run:
+            li_cooldown = get_linkedin_cooldown_reason()
+            if li_cooldown:
+                print(f"[Autopilot] Skipping LinkedIn hiring-manager lookup: {li_cooldown}")
+                warnings.append(li_cooldown)
+            else:
+                collected_li: list[dict[str, str]] = []
+                seen_li_urls: set[str] = set()
+                # Skip previously sent managers so every LinkedIn slot finds NEW people
+                with suppress(Exception):
+                    with sqlite3.connect(DB_PATH, timeout=10.0) as _conn:
+                        for _row in _conn.execute("SELECT linkedin_url FROM digest_sent_managers").fetchall():
+                            seen_li_urls.add(str(_row[0]).strip().lower().rstrip("/"))
+
+                # Priority 1: Instahyre recruiters (current run + pending DB rows)
+                pending_ih = _load_pending_instahyre_recruiters()
+                ih_lookup_targets: list[dict[str, str]] = []
+                seen_ih_key: set[str] = set()
+                for r in [*instahyre_recruiters, *pending_ih]:
+                    nm = str(r.get("name") or "").strip()
+                    co = _clean_company(str(r.get("company") or ""))
+                    if not nm or "recruiter" in nm.lower():
+                        continue
+                    if r.get("linkedin_url"):
+                        u_norm = str(r["linkedin_url"]).strip().lower().rstrip("/")
+                        if u_norm not in seen_li_urls:
+                            seen_li_urls.add(u_norm)
+                            collected_li.append({
+                                "name": nm,
+                                "company": co,
+                                "title": str(r.get("title") or "Instahyre Recruiter"),
+                                "linkedin_url": str(r["linkedin_url"]).strip(),
+                            })
+                        continue
+                    rk = f"{nm.lower()}|{co.lower()}"
+                    if rk not in seen_ih_key:
+                        seen_ih_key.add(rk)
+                        ih_lookup_targets.append({
+                            "query": f"{nm} {co}".strip(),
+                            "tag": "Instahyre Recruiter",
+                            "fallback_name": nm,
+                            "company": co,
+                            "job_key": str(r.get("job_key") or ""),
+                        })
+
+                # Priority 2: Hiring managers / recruiters for matched jobs from OTHER platforms
+                company_targets: list[dict[str, str]] = []
+                seen_cos: set[str] = set()
+                for job_item in [*naukri_applied, *instahyre_applied, *external_links]:
+                    co = _clean_company(str(job_item.get("company") or ""))
+                    src = str(job_item.get("source") or "Job Portal")
+                    if not co or "linkedin" in src.lower():
+                        continue
+                    ck = co.lower()
+                    if ck in seen_cos:
+                        continue
+                    seen_cos.add(ck)
+                    company_targets.append({
+                        "query": f"{co} technical recruiter data",
+                        "tag": f"{src} Hiring Team",
+                        "fallback_name": "",
+                        "company": co,
+                        "job_key": "",
+                    })
+
+                search_plan = [*ih_lookup_targets, *company_targets]
+                li_mgr = BrowserManager()
+                try:
+                    ctx = await li_mgr.ensure_context()
+                    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                    print(
+                        f"[Autopilot] LinkedIn HIRING-MANAGERS-ONLY pass "
+                        f"(NO job scraping; cap {MAX_LINKEDIN_HIRING_PEOPLE_PER_RUN} people; 9-15s human delay; "
+                        f"{len(ih_lookup_targets)} Instahyre + {len(company_targets)} company targets)..."
+                    )
+                    for idx, tgt in enumerate(search_plan):
+                        if len(collected_li) >= MAX_LINKEDIN_HIRING_PEOPLE_PER_RUN:
+                            break
+                        q = tgt["query"]
+                        try:
+                            await page.goto(
+                                f"https://www.linkedin.com/search/results/people/?keywords={urllib.parse.quote(q)}",
+                                wait_until="domcontentloaded",
+                                timeout=28000,
+                            )
+                            await asyncio.sleep(random.uniform(3.5, 5.5))
+                            cur = (page.url or "").lower()
+                            if any(k in cur for k in ("/login", "/checkpoint", "/authwall")):
+                                trigger_linkedin_cooldown("Login/checkpoint hit during hiring-manager lookup", hours=12.0)
+                                warnings.append("LinkedIn login/checkpoint hit — activating 12h safety cooldown & stopping.")
+                                break
+                            max_from_page = 1 if tgt["job_key"] or tgt["fallback_name"] else 2
+                            found_cards = await page.evaluate(
+                                """(limit) => {
+                                    const out = [];
+                                    const links = Array.from(document.querySelectorAll('main a[href*="/in/"]'));
+                                    const seen = new Set();
+                                    for (const a of links) {
+                                        const href = (a.getAttribute('href') || '').split('?')[0].replace(/\\/$/, '');
+                                        if (!href.includes('/in/') || seen.has(href)) continue;
+                                        const card = a.closest('li, div.entity-result, div[data-chameleon-result-urn]');
+                                        const lines = card ? (card.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean) : [];
+                                        const name = (lines[0] || '').replace(/\\s*•.*$/, '').slice(0, 70);
+                                        if (name && name.toLowerCase().includes('linkedin member')) continue;
+                                        const hl = lines.find((ln, i) => i > 0 && ln.length > 8 && !/^\\d/.test(ln) && !ln.toLowerCase().includes('mutual connection')) || '';
+                                        seen.add(href);
+                                        out.push({
+                                            url: href.startsWith('http') ? href : 'https://www.linkedin.com' + href,
+                                            name,
+                                            headline: hl.slice(0, 140),
+                                        });
+                                        if (out.length >= limit) break;
+                                    }
+                                    return out;
+                                }""",
+                                max_from_page,
+                            )
+                            for fc in (found_cards or []):
+                                if len(collected_li) >= MAX_LINKEDIN_HIRING_PEOPLE_PER_RUN:
+                                    break
+                                u_raw = str(fc.get("url") or "").strip().rstrip("/")
+                                u_low = u_raw.lower()
+                                if not u_raw or u_low in seen_li_urls:
+                                    continue
+                                seen_li_urls.add(u_low)
+                                person_name = str(fc.get("name") or tgt["fallback_name"] or "LinkedIn Profile").strip()
+                                person_title = str(fc.get("headline") or tgt["tag"]).strip()
+                                collected_li.append({
+                                    "name": person_name,
+                                    "company": tgt["company"],
+                                    "title": f"{person_title} [{tgt['tag']}]",
+                                    "linkedin_url": u_raw,
+                                })
+                                # Save resolved Instahyre recruiter LinkedIn URL back to SQLite!
+                                if tgt["job_key"]:
+                                    with suppress(Exception):
+                                        with sqlite3.connect(DB_PATH, timeout=10.0) as _conn:
+                                            _conn.execute(
+                                                "UPDATE instahyre_applications SET recruiter_linkedin = ? WHERE job_key = ?",
+                                                (u_raw, tgt["job_key"]),
+                                            )
+                                            _conn.commit()
+                                for ir in instahyre_recruiters:
+                                    if tgt["fallback_name"] and ir.get("name", "").lower() == tgt["fallback_name"].lower():
+                                        ir["linkedin_url"] = u_raw
+                        except Exception:
+                            continue
+
+                        if len(collected_li) < MAX_LINKEDIN_HIRING_PEOPLE_PER_RUN and idx < len(search_plan) - 1:
+                            await asyncio.sleep(random.uniform(9.0, 15.0))
+                except Exception as exc:
+                    warnings.append(f"LinkedIn hiring-manager lookup error: {exc}")
+                finally:
+                    await li_mgr.shutdown()
+
+                # Keep collected hiring managers (strictly capped at 25!) plus any unresolved Instahyre names for manual search
+                final_people: list[dict[str, str]] = list(collected_li[:MAX_LINKEDIN_HIRING_PEOPLE_PER_RUN])
+                existing_names = {p.get("name", "").lower() for p in final_people}
+                for ir in instahyre_recruiters:
+                    if len(final_people) >= MAX_LINKEDIN_HIRING_PEOPLE_PER_RUN:
+                        break
+                    nm = str(ir.get("name") or "").strip()
+                    if nm and nm.lower() not in existing_names:
+                        final_people.append(ir)
+                        existing_names.add(nm.lower())
+                instahyre_recruiters = final_people[:MAX_LINKEDIN_HIRING_PEOPLE_PER_RUN]
+                print(f"[Autopilot] Collected {len(instahyre_recruiters)} hiring manager/recruiter profile(s) (cap {MAX_LINKEDIN_HIRING_PEOPLE_PER_RUN}).")
 
     # ------------------------------------------------------------------
     # 4. Email Relevant Hiring Managers (deduped + capped)

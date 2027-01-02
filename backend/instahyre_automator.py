@@ -321,6 +321,7 @@ async def run_instahyre_scrape_and_apply(
     max_apply: int = 12,
     min_salary_lpa: float = 10.0,
     dry_run: bool = False,
+    lookup_linkedin: bool = True,
 ) -> dict[str, Any]:
     """
     Uses Instahyre's authenticated job_search + employer_public_jobs APIs to find genuine
@@ -606,9 +607,9 @@ async def run_instahyre_scrape_and_apply(
         seen_need.add(k)
         need_lookup.append(r)
 
-    if need_lookup and not dry_run:
-        print(f"[Instahyre] Carefully looking up LinkedIn profiles for up to {min(len(need_lookup), 6)}/{len(need_lookup)} pending Instahyre recruiter(s)...")
-        lookup_map = await _find_recruiter_linkedin_on_linkedin(need_lookup, max_lookups=6)
+    if need_lookup and not dry_run and lookup_linkedin:
+        print(f"[Instahyre] Carefully looking up LinkedIn profiles for up to {min(len(need_lookup), 25)}/{len(need_lookup)} pending Instahyre recruiter(s)...")
+        lookup_map = await _find_recruiter_linkedin_on_linkedin(need_lookup, max_lookups=25)
         for r in recruiters:
             if not r.get("linkedin_url"):
                 key = f"{(r.get('name') or '').lower()}|{(r.get('company') or '').lower()}"
