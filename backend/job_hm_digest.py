@@ -395,6 +395,52 @@ async def _find_hiring_managers_on_linkedin(
     return found[:max(min_managers, 15)], warnings
 
 
+def _fetch_external_jd_text(url: str) -> str:
+    """Fetches visible text from an external JD link referenced by LinkedIn so we read the FULL description."""
+    clean = (url or "").strip()
+    if not clean.startswith("http") or "linkedin.com" in clean.lower():
+        return ""
+    req = urllib.request.Request(
+        clean,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0 Safari/537.36"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "html" not in ctype and "text" not in ctype:
+                return ""
+            raw = resp.read(250_000).decode("utf-8", errors="ignore")
+        raw = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", raw, flags=re.S | re.I)
+        txt = html.unescape(re.sub(r"<[^>]+>", " ", raw))
+        return re.sub(r"\s+", " ", txt).strip()[:5000]
+    except Exception:
+        return ""
+
+
+def _hard_reject_experience(full_text: str) -> tuple[bool, str]:
+    """
+    Zero-tolerance experience check across the FULL job description (LinkedIn + external JD).
+    Returns (rejected, reason). Strictly rejects any role requiring >= 2 years minimum.
+    """
+    t = re.sub(r"\s+", " ", full_text or "")
+    # Catch patterns like "2+ years", "3-5 yrs", "minimum 2 years", "at least 3 yrs", "4 to 6 years"
+    patterns = (
+        r"\b([2-9]|1\d)\s*\+\s*(?:years?|yrs?)\b",
+        r"\b([2-9]|1\d)\s*(?:-|to|–|—)\s*(?:\d+)\s*(?:years?|yrs?)\b",
+        r"(?:minimum|at\s+least|min\.?|requires?|required)\s+(?:of\s+)?([2-9]|1\d)\s*\+?\s*(?:years?|yrs?)\b",
+    )
+    for pat in patterns:
+        for m in re.finditer(pat, t, re.I):
+            start = max(0, m.start() - 35)
+            end = min(len(t), m.end() + 45)
+            ctx = t[start:end].lower()
+            # Ignore phrases talking about company age or unrelated metrics
+            if any(skip in ctx for skip in ("founded", "established", "serving customers", "in business", "over the last")):
+                continue
+            return True, f"Requires {m.group(0).strip()} (> 1.5 yrs)"
+    return False, ""
+
+
 def _build_digest_html(
     *,
     role: str,
@@ -411,9 +457,9 @@ def _build_digest_html(
         f"<span style='color:#64748b;font-size:12px;'>{html.escape(j['company'])} &middot; {html.escape(j['exp'])} &middot; {html.escape(j['source'])}</span>"
         + (f"<br/><span style='color:#059669;font-size:11.5px;'>AI check: {html.escape(j.get('reason',''))}</span>" if j.get("reason") else "")
         + f"</td><td style='padding:9px 10px;border-bottom:1px solid #e2e8f0;white-space:nowrap;'>"
-        f"<a href='{html.escape(j['url'])}' style='color:#4f46e5;font-weight:700;text-decoration:none;'>Apply &rarr;</a></td></tr>"
+        f"<a class='dg-link' href='{html.escape(j['url'])}'>Apply &rarr;</a></td></tr>"
         for j in jobs
-    ) or "<tr><td style='padding:12px;color:#64748b;'>No strictly matched jobs found inside this time window. Try a wider window (e.g., 24h or 72h).</td></tr>"
+    ) or "<tr><td style='padding:12px;color:#64748b;'>No strictly matched LinkedIn jobs (0&ndash;1.5 yrs) found in this time window. Try 24h or 72h.</td></tr>"
 
     mgr_rows = "".join(
         f"<tr><td style='padding:9px 10px;border-bottom:1px solid #e2e8f0;'>"
@@ -421,7 +467,7 @@ def _build_digest_html(
         f"<span style='display:inline-block;background:#ecfdf5;color:#065f46;font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:999px;margin-left:4px;'>{html.escape(m['tag'])}</span><br/>"
         f"<span style='color:#64748b;font-size:12px;'>{html.escape(m['headline'])}</span></td>"
         f"<td style='padding:9px 10px;border-bottom:1px solid #e2e8f0;white-space:nowrap;'>"
-        f"<a href='{html.escape(m['linkedin_url'])}' style='color:#0284c7;font-weight:700;text-decoration:none;'>Open LinkedIn &rarr;</a></td></tr>"
+        f"<a class='dg-link' href='{html.escape(m['linkedin_url'])}'>Open LinkedIn &rarr;</a></td></tr>"
         for m in managers
     ) or "<tr><td style='padding:12px;color:#64748b;'>No hiring managers found.</td></tr>"
 
@@ -432,16 +478,27 @@ def _build_digest_html(
             "<strong>Notes:</strong><ul>" + "".join(f"<li>{html.escape(w)}</li>" for w in warnings) + "</ul></div>"
         )
 
-    html_out = f"""
-    <div style='font-family:Inter,Arial,sans-serif;max-width:740px;margin:0 auto;background:#f8fafc;padding:20px;border-radius:14px;color:#0f172a;'>
+    html_out = f"""<!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <style>
+        a.dg-link:link {{ color: #2563eb; font-weight: 700; text-decoration: none; }}
+        a.dg-link:visited {{ color: #7c3aed !important; font-weight: 600; text-decoration: line-through; }}
+        a.dg-link:hover {{ text-decoration: underline; }}
+      </style>
+    </head>
+    <body style='margin:0;padding:16px;background:#f8fafc;'>
+    <div style='font-family:Inter,Arial,sans-serif;max-width:740px;margin:0 auto;background:#f8fafc;padding:4px;border-radius:14px;color:#0f172a;'>
       <div style='background:linear-gradient(135deg,#0f172a,#4f46e5,#0284c7);color:#fff;padding:20px 24px;border-radius:12px;'>
-        <div style='font-size:11px;letter-spacing:0.1em;text-transform:uppercase;opacity:0.85;'>On-Demand Job &amp; Hiring Manager Digest &middot; Past {hours}h</div>
-        <h2 style='margin:6px 0 4px;'>{html.escape(role)} (0&ndash;1.5 yrs, &ge;10 LPA or unlisted)</h2>
-        <div style='font-size:13px;opacity:0.9;'>{len(jobs)} matched jobs &middot; {len(managers)} LinkedIn hiring managers to connect manually &middot; {html.escape(now_ist)} IST</div>
+        <div style='font-size:11px;letter-spacing:0.1em;text-transform:uppercase;opacity:0.85;'>LinkedIn-Only Digest &middot; Past {hours}h</div>
+        <h2 style='margin:6px 0 4px;'>{html.escape(role)} (Strictly 0&ndash;1.5 yrs, Full JD Checked)</h2>
+        <div style='font-size:13px;opacity:0.9;'>{len(jobs)} verified LinkedIn jobs &middot; {len(managers)} hiring managers to connect &middot; {html.escape(now_ist)} IST</div>
       </div>
 
       <div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px;margin-top:16px;'>
-        <h3 style='margin:0 0 8px;font-size:15px;'>1. Strictly Matched Jobs to Apply ({len(jobs)})</h3>
+        <h3 style='margin:0 0 4px;font-size:15px;'>1. Strictly Matched LinkedIn Jobs &amp; Feed Posts ({len(jobs)})</h3>
+        <p style='margin:0 0 8px;font-size:11.5px;color:#64748b;'>Clicked links turn purple/strikethrough in Outlook, Apple Mail &amp; desktop browsers (note: Gmail web hides visited link colors for privacy).</p>
         <table style='width:100%;border-collapse:collapse;'>{job_rows}</table>
       </div>
 
@@ -453,6 +510,8 @@ def _build_digest_html(
 
       {warn_html}
     </div>
+    </body>
+    </html>
     """
 
     plain = (
@@ -470,60 +529,9 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
     candidates: list[dict[str, Any]] = []
     seed_managers: list[dict[str, str]] = []
 
-    print(f"[Digest] Scanning jobs for '{role}' posted in past {hours}h (min {min_managers} hiring managers)...")
+    print(f"[Digest] STRICT LinkedIn-only scan for '{role}' posted in past {hours}h (min {min_managers} hiring managers)...")
 
-    # 1. Cloud Job Discovery (exact hours)
-    for j in _fetch_cloud_jobs(role, hours):
-        if not j.get("is_matched", True):
-            continue
-        ok, exp_lbl = _is_strictly_relevant(str(j.get("title") or ""), str(j.get("experience_required") or ""), str(j.get("snippet") or ""))
-        if not ok:
-            continue
-        u = str(j.get("apply_url") or "")
-        if u:
-            candidates.append({
-                "title": str(j.get("title") or ""),
-                "company": str(j.get("company") or ""),
-                "exp": exp_lbl,
-                "salary": str(j.get("salary") or ""),
-                "description": str(j.get("snippet") or ""),
-                "source": str(j.get("source_label") or j.get("source") or "Cloud"),
-                "url": u,
-            })
-
-    # 2. Scale Org Career Boards (Greenhouse / Lever / Ashby)
-    try:
-        scale_jobs, _ = scrape_scale_org_careers(max_age_hours=max(hours, 24))
-        for sj in scale_jobs:
-            candidates.append({
-                "title": str(sj.get("title") or ""),
-                "company": str(sj.get("company") or ""),
-                "exp": "Check full JD via AI",
-                "salary": "",
-                "description": str(sj.get("description") or ""),
-                "source": str(sj.get("source") or "Scale Careers"),
-                "url": str(sj.get("url") or ""),
-            })
-    except Exception as exc:
-        warnings.append(f"Scale careers note: {exc}")
-
-    # 3. Priority Portals (Instahyre, Cutshort, Wellfound, Hirist, Indeed, Foundit, Weekday)
-    try:
-        pp_jobs, _ = scrape_priority_portals((role.lower(),))
-        for pj in pp_jobs:
-            candidates.append({
-                "title": str(pj.get("title") or ""),
-                "company": str(pj.get("company") or ""),
-                "exp": "Check full JD via AI",
-                "salary": "",
-                "description": str(pj.get("description") or ""),
-                "source": str(pj.get("source") or "Priority Portal"),
-                "url": str(pj.get("url") or ""),
-            })
-    except Exception as exc:
-        warnings.append(f"Priority portals note: {exc}")
-
-    # 4. LinkedIn Home Feed (people you follow!) + LinkedIn Jobs (live Playwright!)
+    # STRICTLY LinkedIn ONLY: Home Feed (people you follow) + LinkedIn Jobs section!
     li_mgr = BrowserManager()
     try:
         feed_jobs, feed_posters, feed_warnings = await _scan_linkedin_feed_posts(
@@ -566,7 +574,7 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
         await run_linkedin_job_scrape(
             browser_manager=li_mgr,
             query=role,
-            max_jobs=12,
+            max_jobs=20,
             location="India",
             company="",
             date_posted=_date_posted_bucket(hours),
@@ -579,7 +587,7 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
             candidate_years=1.5,
             candidate_skills=["Python", "SQL", "PySpark", "Databricks", "Azure Data Factory", "ETL/ELT"],
             resume_text="",
-            experience_filter_mode="exclude-over",
+            experience_filter_mode="strict-range",
             strict_title_match=True,
             small_orgs_priority=True,
             small_orgs_only=False,
@@ -611,15 +619,26 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
 
     verified_jobs: list[dict[str, Any]] = []
     for c in unique_cands[:40]:
+        # Read FULL external JD page when linked from LinkedIn so hidden experience rules are caught!
+        ext_jd_text = _fetch_external_jd_text(c.get("url", ""))
+        full_desc = f"{c.get('description', '')}\n{ext_jd_text}".strip()
+
+        # Zero-tolerance hard experience reject (never include >= 2 yrs anywhere in full JD!)
+        hard_drop, hard_reason = _hard_reject_experience(f"{c.get('exp', '')} {full_desc}")
+        if hard_drop:
+            print(f"  [EXP DROP] {c['title']} @ {c['company']} — {hard_reason}")
+            continue
+
         verdict = _ai_verify_job_match(
             env=env,
             title=c["title"],
             company=c["company"],
-            description=c["description"],
+            description=full_desc,
             salary_text=c["salary"],
             exp_text=c["exp"],
         )
         if not verdict["is_match"]:
+            print(f"  [AI DROP] {c['title']} @ {c['company']} — {verdict['reason']}")
             continue
         verified_jobs.append({
             "title": c["title"],
