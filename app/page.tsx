@@ -4,6 +4,7 @@ import { FormEvent, KeyboardEvent, useEffect, useState } from "react";
 import { ATTACHMENT_EXTENSIONS, getAttachmentMimeType, MAX_ATTACHMENT_BYTES } from "@/lib/attachments";
 import WorkspaceNav from "@/app/components/workspace-nav";
 import { loadRecipients, OutreachRole, saveRecipients } from "@/lib/outreach";
+import { isOwnerEmail } from "@/lib/owner-access";
 import { MESSAGE_TEMPLATES, type MessageTemplateId } from "@/lib/outreach-templates";
 
 type Status = {
@@ -207,7 +208,10 @@ export default function Home() {
     setRecipientsLoaded(true);
   }, []);
 
+  const isOwner = Boolean(status?.connected && isOwnerEmail(status.email));
+
   useEffect(() => {
+    if (!isOwner) return;
     let active = true;
     async function pollAutopilot() {
       try {
@@ -248,7 +252,7 @@ export default function Home() {
       active = false;
       window.clearInterval(t);
     };
-  }, []);
+  }, [isOwner]);
 
   async function handleRunDigest() {
     setDigestStarting(true);
@@ -1001,6 +1005,8 @@ export default function Home() {
               <span>Sent securely through your connected Gmail account</span>
             </div>
 
+            {isOwner && (
+              <>
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginTop: 14 }}>
               <button
                 type="button"
@@ -1164,6 +1170,8 @@ export default function Home() {
                 </p>
               )}
             </div>
+              </>
+            )}
           </div>
 
           <div className="hero-art" aria-hidden="true">
