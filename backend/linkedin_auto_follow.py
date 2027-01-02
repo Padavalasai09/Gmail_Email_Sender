@@ -68,6 +68,30 @@ def _record_follow(profile_url: str, name: str, source: str, status: str) -> Non
         conn.commit()
 
 
+_LARGE_SERVICE_RE = re.compile(
+    r"\b(tcs|tata consultancy|infosys|wipro|accenture|cognizant|capgemini|hcl|"
+    r"tech mahindra|ltimindtree|lti|dxc|ibm|deloitte|pwc|kpmg|ey|ernst|genpact|"
+    r"mphasis|hexaware|virtusa|persistent|mindtree|ntt data|ust global|sopra steria)\b",
+    re.I,
+)
+
+_SMALL_ORG_RE = re.compile(
+    r"\b(startup|start-up|seed|series\s*[ab]|pre-seed|early[- ]stage|founding|"
+    r"y\s*combinator|yc\s+[wsf]\d{2}|stealth|bootstrapped|fast[- ]growing|"
+    r"product company|small team|0\s*to\s*1|remote[- ]first|ai startup|fintech|saas)\b",
+    re.I,
+)
+
+
+def _startup_priority_rank(text: str) -> int:
+    """Lower rank = higher follow priority (startups/small orgs first, mega IT services last)."""
+    if _SMALL_ORG_RE.search(text or ""):
+        return 0
+    if _LARGE_SERVICE_RE.search(text or ""):
+        return 2
+    return 1
+
+
 def _collect_targets_from_db(already: set[str]) -> list[dict[str, str]]:
     targets: list[dict[str, str]] = []
     seen: set[str] = set(already)
@@ -76,31 +100,35 @@ def _collect_targets_from_db(already: set[str]) -> list[dict[str, str]]:
         conn.row_factory = sqlite3.Row
         # 1. Hiring team members from scraped LinkedIn jobs (highest priority!)
         for row in conn.execute(
-            "SELECT hiring_team_json FROM job_results WHERE hiring_team_json IS NOT NULL AND hiring_team_json != '[]'"
+            "SELECT hiring_team_json, company, description FROM job_results WHERE hiring_team_json IS NOT NULL AND hiring_team_json != '[]'"
         ).fetchall():
             try:
                 members = json.loads(row["hiring_team_json"] or "[]")
             except Exception:
                 continue
+            ctx_blob = f"{row['company'] or ''} {row['description'] or ''}"
+            rank = _startup_priority_rank(ctx_blob)
             for m in members:
                 if not isinstance(m, dict):
                     continue
                 u = _normalize_profile_url(str(m.get("linkedin_url") or ""))
                 if u and u not in seen:
                     seen.add(u)
-                    targets.append({"url": u, "name": str(m.get("name") or ""), "source": "hiring_manager"})
+                    label = "startup_hm" if rank == 0 else "hiring_manager"
+                    targets.append({"url": u, "name": str(m.get("name") or ""), "source": label, "rank": rank})
 
-        # 2. Authors of Data Engineer hiring posts (newest first!)
+        # 2. Authors of Data Engineer hiring posts (startups/small orgs FIRST, then newest!)
         for row in conn.execute(
             """
-            SELECT author_name, author_url, role_title, post_text
+            SELECT author_name, author_headline, author_url, role_title, post_text
             FROM post_results
             WHERE author_url LIKE '%linkedin.com/in/%' AND is_hiring = 1
             ORDER BY checked_at DESC
             """
         ).fetchall():
-            combined = f"{row['role_title'] or ''} {row['post_text'] or ''}".lower()
-            if not any(k in combined for k in ("data engineer", "analytics engineer", "etl", "databricks", "pyspark", "data platform")):
+            combined = f"{row['author_headline'] or ''} {row['role_title'] or ''} {row['post_text'] or ''}"
+            low = combined.lower()
+            if not any(k in low for k in ("data engineer", "analytics engineer", "etl", "databricks", "pyspark", "data platform")):
                 continue
             u = _normalize_profile_url(str(row["author_url"] or ""))
             if u and u not in seen:
@@ -108,8 +136,12 @@ def _collect_targets_from_db(already: set[str]) -> list[dict[str, str]]:
                 name = str(row["author_name"] or "")
                 if name.lower() == "unknown author":
                     name = ""
-                targets.append({"url": u, "name": name, "source": "de_hiring_post"})
+                rank = _startup_priority_rank(combined)
+                src_label = "startup_de_poster" if rank == 0 else "de_hiring_post"
+                targets.append({"url": u, "name": name, "source": src_label, "rank": rank})
 
+    # Sort small-scale/startup orgs FIRST so your LinkedIn feed trains on high-reply teams!
+    targets.sort(key=lambda t: int(t.get("rank", 1)))
     return targets
 
 

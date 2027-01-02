@@ -79,6 +79,28 @@ def _date_posted_bucket(hours: int) -> str:
     return "past-month"
 
 
+_SMALL_ORG_RE = re.compile(
+    r"\b(startup|start-up|seed|series\s*[ab]|pre-seed|early[- ]stage|founding|"
+    r"y\s*combinator|yc|stealth|bootstrapped|fast[- ]growing|small team|0\s*to\s*1|"
+    r"remote[- ]first|ai startup|fintech|saas|wellfound|cutshort|instahyre|ashby)\b",
+    re.I,
+)
+_MEGA_SERVICES_RE = re.compile(
+    r"\b(tcs|tata consultancy|infosys|wipro|accenture|cognizant|capgemini|hcl|"
+    r"tech mahindra|ltimindtree|dxc|ibm|deloitte|pwc|kpmg|ey|genpact|mphasis|ntt data)\b",
+    re.I,
+)
+
+
+def _small_org_bonus(text: str, source: str = "") -> int:
+    blob = f"{source} {text}".lower()
+    if _SMALL_ORG_RE.search(blob):
+        return 2
+    if _MEGA_SERVICES_RE.search(blob):
+        return 0
+    return 1
+
+
 async def _scan_linkedin_feed_posts(
     *,
     mgr: BrowserManager,
@@ -276,9 +298,12 @@ async def _find_hiring_managers_on_linkedin(
                 queries.append((f"{c} {role} hiring manager", f"{c} Hiring Mgr"))
                 queries.append((f"{c} technical recruiter", f"{c} Recruiter"))
         queries.extend([
+            (f"startup {role} hiring India", "Startup Hiring Mgr"),
+            (f"founding {role} hiring India", "Startup Leader"),
+            (f"{role} hiring manager startup India", "Small-Org Hiring Mgr"),
+            (f"data engineering lead startup India", "Small-Org Tech Lead"),
             (f"{role} hiring manager India", "Hiring Manager"),
             (f"{role} technical recruiter India", "Tech Recruiter"),
-            (f"data engineering manager India", "Data Eng Manager"),
             (f"talent acquisition {role} India", "Talent Acquisition"),
         ])
 
@@ -605,7 +630,14 @@ async def run_digest(role: str = "Data Engineer", hours: int = 24, min_managers:
             "score": verdict["match_score"],
             "reason": verdict["reason"],
         })
-    verified_jobs.sort(key=lambda x: (-_source_priority(str(x.get("source") or "")), -int(x.get("score") or 0)))
+    # Prioritize small-scale / startup orgs FIRST (highest reply rate!), then portal priority & AI score!
+    verified_jobs.sort(
+        key=lambda x: (
+            -_small_org_bonus(f"{x.get('company','')} {x.get('title','')} {x.get('reason','')}", str(x.get("source") or "")),
+            -_source_priority(str(x.get("source") or "")),
+            -int(x.get("score") or 0),
+        )
+    )
 
     # Collect >= min_managers relevant LinkedIn profiles (NO connecting!)
     target_companies = list(dict.fromkeys([_clean_company(j["company"]) for j in verified_jobs if _clean_company(j["company"])]))
